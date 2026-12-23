@@ -1,0 +1,5 @@
+<resources>
+    <string name="welcome_message">Добро пожаловать</string>>
+    <string name="app_name">app_table</string>
+    <string name="message_create_folder">Создать папку</string>
+</resources>
