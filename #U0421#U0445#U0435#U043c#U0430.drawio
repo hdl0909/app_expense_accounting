@@ -1,0 +1,83 @@
+<mxfile host="Electron" agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) draw.io/29.5.2 Chrome/142.0.7444.265 Electron/39.6.1 Safari/537.36" version="29.5.2">
+  <diagram name="Страница-1" id="dLWNl8xH1vggDDavcJBk">
+    <mxGraphModel dx="834" dy="507" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-11" edge="1" parent="1" source="IGRcs95IsEsYRmlQ0CYX-1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-7">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-1" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="Пользователь рассчитался по квитанции и хочет сохранить эту информацию" vertex="1">
+          <mxGeometry height="90" width="150" x="80" y="295" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-2" parent="1" style="swimlane;whiteSpace=wrap;html=1;" value="Приложение для учета расходов" vertex="1">
+          <mxGeometry height="380" width="486" x="260" y="150" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-15" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;dashed=1;" target="IGRcs95IsEsYRmlQ0CYX-12">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-7" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Меню содержит объекты&amp;nbsp;" vertex="1">
+          <mxGeometry height="30" width="150" x="10" y="80" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-10" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;dashed=1;" target="IGRcs95IsEsYRmlQ0CYX-7">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-16" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-12">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="150" y="40" />
+              <mxPoint x="170" y="40" />
+              <mxPoint x="170" y="120" />
+              <mxPoint x="85" y="120" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-9" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Содержит метаданные" vertex="1">
+          <mxGeometry height="30" width="130" x="20" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-18" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-12" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-17">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-12" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Объекты содержат вид расчёта" vertex="1">
+          <mxGeometry height="40" width="160" x="5" y="130" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-13" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-12" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;" target="IGRcs95IsEsYRmlQ0CYX-12">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-20" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-17" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-19">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-24" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-17" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-22">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-17" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Можно ввести дату и сумму расчёта" vertex="1">
+          <mxGeometry height="40" width="145" x="12.5" y="190" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-19" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Можно сохранить файлы рядом с этим расчетом (квитанция)" vertex="1">
+          <mxGeometry height="50" width="135" x="17.5" y="250" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-25" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-22" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-23">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-29" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-22" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="IGRcs95IsEsYRmlQ0CYX-28">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-22" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Сохраняется в историю" vertex="1">
+          <mxGeometry height="40" width="120" x="176" y="190" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-23" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Строится график" vertex="1">
+          <mxGeometry height="40" width="120" x="320" y="190" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-28" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Экспорт в эксель" vertex="1">
+          <mxGeometry height="35" width="120" x="176" y="257.5" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-31" edge="1" parent="IGRcs95IsEsYRmlQ0CYX-2" source="IGRcs95IsEsYRmlQ0CYX-30" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;dashed=1;" target="IGRcs95IsEsYRmlQ0CYX-23">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="IGRcs95IsEsYRmlQ0CYX-30" parent="IGRcs95IsEsYRmlQ0CYX-2" style="rounded=0;whiteSpace=wrap;html=1;" value="Возможность выбора диапазона" vertex="1">
+          <mxGeometry height="40" width="120" x="320" y="260" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
