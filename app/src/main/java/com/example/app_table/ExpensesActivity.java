@@ -49,6 +49,8 @@ public class ExpensesActivity extends AppCompatActivity {
 
     private List<ExpenseEntity> expenses = new ArrayList<>();
     private final Map<Integer, List<String>> expenseValuesForDisplay = new HashMap<>();
+    private Button hideAllExpensesButton;
+    private boolean allExpensesHidden = false;
 
     private int categoryId;
     private String categoryName;
@@ -114,6 +116,23 @@ public class ExpensesActivity extends AppCompatActivity {
         addExpenseButton.setOnClickListener(v ->
                 showExpenseDialog(null)
         );
+
+        // Кнопка управления общими константами во вкладке «Расходы».
+        Button manageConstantsButton = findViewById(R.id.manageConstantsButton);
+        if (manageConstantsButton != null) {
+            manageConstantsButton.setOnClickListener(v -> showConstantsDialog());
+        }
+
+        hideAllExpensesButton = findViewById(R.id.hideAllExpensesButton);
+        if (hideAllExpensesButton != null) {
+            hideAllExpensesButton.setOnClickListener(v -> {
+                allExpensesHidden = !allExpensesHidden;
+                hideAllExpensesButton.setText(
+                        allExpensesHidden ? "Показать расходы" : "Скрыть расходы"
+                );
+                updateExpensesList();
+            });
+        }
 
         loadExpenses();
     }
@@ -482,6 +501,13 @@ public class ExpensesActivity extends AppCompatActivity {
                 isEmpty ? View.VISIBLE : View.GONE
         );
 
+        // При скрытии убираем все карточки целиком: не остаются ни заголовки,
+        // ни свёрнутые блоки, ни другие элементы отдельных расходов.
+        if (allExpensesHidden && !isEmpty) {
+            emptyExpensesMessage.setVisibility(View.GONE);
+            return;
+        }
+
         for (ExpenseEntity expense : expenses) {
 
             LinearLayout card = new LinearLayout(this);
@@ -512,12 +538,17 @@ public class ExpensesActivity extends AppCompatActivity {
 
             cardParams.bottomMargin = dp(10);
 
+            // Заголовок и содержимое карточки.
             TextView title = new TextView(this);
             title.setText("Расход №" + (expenses.indexOf(expense) + 1));
             title.setTextSize(16);
             title.setTextColor(Color.rgb(38, 54, 75));
             title.setTypeface(null, Typeface.BOLD);
             card.addView(title);
+
+            LinearLayout content = new LinearLayout(this);
+            content.setOrientation(LinearLayout.VERTICAL);
+            card.addView(content);
 
             List<String> displayValues = expenseValuesForDisplay.get(expense.id);
             if (displayValues != null && !displayValues.isEmpty()) {
@@ -530,14 +561,14 @@ public class ExpensesActivity extends AppCompatActivity {
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT);
                     valueParams.topMargin = dp(4);
-                    card.addView(valueView, valueParams);
+                    content.addView(valueView, valueParams);
                 }
             } else {
                 TextView empty = new TextView(this);
                 empty.setText("Нет заполненных значений");
                 empty.setTextSize(12);
                 empty.setTextColor(colorSecondary);
-                card.addView(empty);
+                content.addView(empty);
             }
 
             if (expense.description != null && !expense.description.trim().isEmpty()) {
@@ -549,7 +580,7 @@ public class ExpensesActivity extends AppCompatActivity {
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT);
                 commentParams.topMargin = dp(6);
-                card.addView(commentView, commentParams);
+                content.addView(commentView, commentParams);
             }
 
             // Строка с кнопками
@@ -632,7 +663,7 @@ public class ExpensesActivity extends AppCompatActivity {
                     showDeleteConfirmation(expense)
             );
 
-            card.addView(buttonsRow, buttonsParams);
+            content.addView(buttonsRow, buttonsParams);
 
             expensesContainer.addView(card, cardParams);
         }
@@ -655,6 +686,244 @@ public class ExpensesActivity extends AppCompatActivity {
                     });
                 })
                 .show();
+    }
+
+
+    // ------------------------------------------------------------
+    // Управление общими константами внутри вкладки «Расходы».
+    // ------------------------------------------------------------
+
+    private void showConstantsDialog() {
+        databaseExecutor.execute(() -> {
+            List<ConstantEntity> constants = database.constantDao().getAll();
+            runOnUiThread(() -> buildConstantsDialog(constants));
+        });
+    }
+
+    private void buildConstantsDialog(List<ConstantEntity> constants) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        Button addButton = new Button(this);
+        addButton.setText("+ Добавить константу");
+        addButton.setAllCaps(false);
+        addButton.setTextColor(colorAccent);
+        content.addView(addButton);
+
+        ScrollView scrollView = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scrollView.addView(list);
+        content.addView(scrollView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(350)));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Константы")
+                .setView(content)
+                .setNegativeButton("Закрыть", null)
+                .create();
+
+        if (constants == null || constants.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("Констант пока нет");
+            empty.setTextColor(colorSecondary);
+            empty.setTextSize(14);
+            empty.setGravity(android.view.Gravity.CENTER);
+            empty.setPadding(0, dp(24), 0, dp(24));
+            list.addView(empty);
+        } else {
+            for (ConstantEntity constant : constants) {
+                addConstantRow(list, constant, dialog);
+            }
+        }
+
+        addButton.setOnClickListener(v -> {
+            dialog.dismiss();
+            showConstantEditDialog(null, this::showConstantsDialog);
+        });
+
+        dialog.show();
+    }
+
+    private void addConstantRow(
+            LinearLayout container,
+            ConstantEntity constant,
+            AlertDialog parentDialog
+    ) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(Color.rgb(247, 249, 252));
+        background.setCornerRadius(dp(10));
+        background.setStroke(dp(1), Color.rgb(226, 231, 239));
+        row.setBackground(background);
+
+        TextView nameView = new TextView(this);
+        nameView.setText(constant.name == null ? "Без названия" : constant.name);
+        nameView.setTextColor(colorText);
+        nameView.setTextSize(15);
+        nameView.setTypeface(null, Typeface.BOLD);
+        row.addView(nameView);
+
+        String unit = constant.unit == null || constant.unit.trim().isEmpty()
+                ? "" : " " + constant.unit.trim();
+        TextView valueView = new TextView(this);
+        valueView.setText((constant.value == null ? "" : constant.value) + unit);
+        valueView.setTextColor(colorSecondary);
+        valueView.setTextSize(14);
+        LinearLayout.LayoutParams valueParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        valueParams.topMargin = dp(3);
+        row.addView(valueView, valueParams);
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button editButton = new Button(this);
+        editButton.setText("Изменить");
+        editButton.setAllCaps(false);
+        editButton.setTextSize(12);
+
+        Button deleteButton = new Button(this);
+        deleteButton.setText("Удалить");
+        deleteButton.setAllCaps(false);
+        deleteButton.setTextSize(12);
+        deleteButton.setTextColor(colorDanger);
+
+        buttons.addView(editButton, new LinearLayout.LayoutParams(
+                0, dp(42), 1));
+        buttons.addView(deleteButton, new LinearLayout.LayoutParams(
+                0, dp(42), 1));
+
+        LinearLayout.LayoutParams buttonsParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        buttonsParams.topMargin = dp(4);
+        row.addView(buttons, buttonsParams);
+
+        editButton.setOnClickListener(v -> {
+            parentDialog.dismiss();
+            showConstantEditDialog(constant, this::showConstantsDialog);
+        });
+
+        deleteButton.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Удалить константу?")
+                .setMessage("Константа будет удалена из общего списка.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить", (d, which) ->
+                        databaseExecutor.execute(() -> {
+                            database.constantDao().delete(constant);
+                            runOnUiThread(() -> {
+                                parentDialog.dismiss();
+                                showConstantsDialog();
+                            });
+                        }))
+                .show());
+
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowParams.bottomMargin = dp(8);
+        container.addView(row, rowParams);
+    }
+
+    private void showConstantEditDialog(
+            ConstantEntity existing,
+            Runnable onSaved
+    ) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), 0);
+
+        EditText nameInput = new EditText(this);
+        nameInput.setHint("Название");
+        nameInput.setSingleLine(true);
+        form.addView(nameInput);
+
+        EditText valueInput = new EditText(this);
+        valueInput.setHint("Числовое значение");
+        valueInput.setSingleLine(true);
+        valueInput.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        form.addView(valueInput);
+
+        EditText unitInput = new EditText(this);
+        unitInput.setHint("Единица измерения (необязательно)");
+        unitInput.setSingleLine(true);
+        form.addView(unitInput);
+
+        if (existing != null) {
+            nameInput.setText(existing.name);
+            valueInput.setText(existing.value);
+            unitInput.setText(existing.unit);
+        }
+
+        AlertDialog editDialog = new AlertDialog.Builder(this)
+                .setTitle(existing == null ? "Новая константа" : "Изменить константу")
+                .setView(form)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null)
+                .create();
+
+        editDialog.setOnShowListener(ignored ->
+                editDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                    String name = nameInput.getText().toString().trim();
+                    String value = valueInput.getText().toString().trim();
+                    String unit = unitInput.getText().toString().trim();
+
+                    if (name.isEmpty()) {
+                        nameInput.setError("Введите название");
+                        return;
+                    }
+                    if (value.isEmpty()) {
+                        valueInput.setError("Введите значение");
+                        return;
+                    }
+                    try {
+                        new BigDecimal(value.replace(',', '.'));
+                    } catch (NumberFormatException exception) {
+                        valueInput.setError("Введите корректное число");
+                        return;
+                    }
+
+                    ConstantEntity constant = existing == null
+                            ? new ConstantEntity(name, value.replace(',', '.'),
+                                    unit.isEmpty() ? null : unit)
+                            : existing;
+                    constant.name = name;
+                    constant.value = value.replace(',', '.');
+                    constant.unit = unit.isEmpty() ? null : unit;
+
+                    databaseExecutor.execute(() -> {
+                        ConstantEntity duplicate = database.constantDao().getByName(name);
+                        boolean duplicateExists = duplicate != null
+                                && (existing == null || duplicate.id != existing.id);
+
+                        if (duplicateExists) {
+                            runOnUiThread(() -> nameInput.setError(
+                                    "Константа с таким названием уже существует"));
+                            return;
+                        }
+
+                        if (existing == null) {
+                            database.constantDao().insert(constant);
+                        } else {
+                            database.constantDao().update(constant);
+                        }
+
+                        runOnUiThread(() -> {
+                            editDialog.dismiss();
+                            if (onSaved != null) onSaved.run();
+                        });
+                    });
+                }));
+
+        editDialog.show();
     }
 
     // Перевод dp в px

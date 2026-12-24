@@ -10,9 +10,10 @@ import androidx.room.RoomDatabase;
                 ExpenseCategoryEntity.class,
                 ExpenseEntity.class,
                 ExpenseFieldDefinitionEntity.class,
-                ExpenseFieldValueEntity.class
+                ExpenseFieldValueEntity.class,
+                ConstantEntity.class
         },
-        version = 5,
+        version = 6,
         exportSchema = false
 )
 public abstract class AppDatabase extends RoomDatabase {
@@ -28,4 +29,6 @@ public abstract class AppDatabase extends RoomDatabase {
     public abstract ExpenseFieldDefinitionDao expenseFieldDefinitionDao();
 
     public abstract ExpenseFieldValueDao expenseFieldValueDao();
+
+    public abstract ConstantDao constantDao();
 }

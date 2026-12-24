@@ -82,6 +82,27 @@ public class DatabaseClient {
                 }
             };
 
+    private static final Migration MIGRATION_5_6 =
+            new Migration(5, 6) {
+                @Override
+                public void migrate(SupportSQLiteDatabase db) {
+
+                    db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `app_constants` (" +
+                                    "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                    "`name` TEXT, " +
+                                    "`value` TEXT, " +
+                                    "`unit` TEXT)"
+                    );
+
+                    db.execSQL(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+                                    "`index_app_constants_name` " +
+                                    "ON `app_constants` (`name`)"
+                    );
+                }
+            };
+
     private DatabaseClient(Context context) {
 
         database = Room.databaseBuilder(
@@ -89,7 +110,11 @@ public class DatabaseClient {
                         AppDatabase.class,
                         "expenses_database"
                 )
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6
+                )
                 .build();
     }
 
