@@ -198,14 +198,59 @@ public class ExpensesActivity extends AppCompatActivity {
         databaseExecutor.execute(() -> {
             List<ExpenseFieldDefinitionEntity> definitions =
                     database.expenseFieldDefinitionDao().getByCategoryId(categoryId);
-            List<ExpenseFieldValueEntity> oldValues = editing
-                    ? database.expenseFieldValueDao().getByExpenseId(existingExpense.id)
-                    : new ArrayList<>();
+            List<ExpenseFieldValueEntity> oldValues;
+            if (editing) {
+                oldValues = database.expenseFieldValueDao().getByExpenseId(existingExpense.id);
+            } else {
+                // Для новой карточки переносим только формулы из последней карточки
+                // этой категории. Обычные значения намеренно не копируются.
+                oldValues = getFormulaTemplatesFromPreviousExpense();
+            }
             Map<Integer, ExpenseFieldValueEntity> values = new HashMap<>();
-            for (ExpenseFieldValueEntity value : oldValues) values.put(value.fieldDefinitionId, value);
+            for (ExpenseFieldValueEntity value : oldValues) {
+                values.put(value.fieldDefinitionId, value);
+            }
             List<ConstantEntity> constants = database.constantDao().getAll();
             runOnUiThread(() -> buildExpenseDialog(existingExpense, definitions, values, constants));
         });
+    }
+
+
+    /**
+     * Возвращает только формульные значения из последней созданной карточки
+     * текущей категории. Значения полей, введённые вручную, не переносятся.
+     */
+    private List<ExpenseFieldValueEntity> getFormulaTemplatesFromPreviousExpense() {
+        List<ExpenseEntity> categoryExpenses = database.expenseDao().getByCategoryId(categoryId);
+        if (categoryExpenses == null || categoryExpenses.isEmpty()) {
+            return new ArrayList<>();
+        }
+
+        ExpenseEntity latestExpense = null;
+        for (ExpenseEntity expense : categoryExpenses) {
+            if (expense == null) continue;
+            if (latestExpense == null
+                    || expense.date > latestExpense.date
+                    || (expense.date == latestExpense.date && expense.id > latestExpense.id)) {
+                latestExpense = expense;
+            }
+        }
+
+        if (latestExpense == null) return new ArrayList<>();
+
+        List<ExpenseFieldValueEntity> previousValues =
+                database.expenseFieldValueDao().getByExpenseId(latestExpense.id);
+        List<ExpenseFieldValueEntity> formulaTemplates = new ArrayList<>();
+        for (ExpenseFieldValueEntity value : previousValues) {
+            if (value.formulaExpression != null
+                    && !value.formulaExpression.trim().isEmpty()) {
+                // Копируем выражение и последний результат, но не обычные значения.
+                formulaTemplates.add(new ExpenseFieldValueEntity(
+                        0, value.fieldDefinitionId, value.value,
+                        value.formulaExpression, value.calculatedValue));
+            }
+        }
+        return formulaTemplates;
     }
 
     private void buildExpenseDialog(ExpenseEntity existingExpense,
@@ -479,7 +524,7 @@ public class ExpensesActivity extends AppCompatActivity {
             block.addView(hintRow);
             hintButton.setOnClickListener(v -> new AlertDialog.Builder(this)
                     .setTitle("Ввод формул")
-                    .setMessage("Начните значение со знака =. Для подстановки поля или константы введите [ и выберите вариант из списка. После ввода формулы нажмите Enter для отображения результата\n\nПоддерживаются +, -, *, / и скобки.")
+                    .setMessage("Начните значение со знака =. Для подстановки поля или константы введите [ и выберите вариант из списка.\n\nПример: = [Количество] * [Тариф]\n\nПоддерживаются +, -, *, / и скобки.")
                     .setPositiveButton("Понятно", null)
                     .show());
 
