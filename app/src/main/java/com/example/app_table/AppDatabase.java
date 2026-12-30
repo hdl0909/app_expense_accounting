@@ -13,7 +13,7 @@ import androidx.room.RoomDatabase;
                 ExpenseFieldValueEntity.class,
                 ConstantEntity.class
         },
-        version = 6,
+        version = 7,
         exportSchema = false
 )
 public abstract class AppDatabase extends RoomDatabase {

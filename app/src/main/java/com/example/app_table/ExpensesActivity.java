@@ -8,12 +8,16 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.InputType;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.PopupWindow;
 import android.widget.ArrayAdapter;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -180,6 +184,12 @@ public class ExpensesActivity extends AppCompatActivity {
         EditText input;
         Button dateButton;
         Calendar selectedDate;
+        TextView formulaResultView;
+        TextView headingLabel;
+        TextView formulaModeView;
+        PopupWindow autocompletePopup;
+        String formulaExpression;
+        String calculatedValue;
     }
 
     // Форма расхода состоит только из пользовательских полей категории.
@@ -191,15 +201,17 @@ public class ExpensesActivity extends AppCompatActivity {
             List<ExpenseFieldValueEntity> oldValues = editing
                     ? database.expenseFieldValueDao().getByExpenseId(existingExpense.id)
                     : new ArrayList<>();
-            Map<Integer, String> values = new HashMap<>();
-            for (ExpenseFieldValueEntity value : oldValues) values.put(value.fieldDefinitionId, value.value);
-            runOnUiThread(() -> buildExpenseDialog(existingExpense, definitions, values));
+            Map<Integer, ExpenseFieldValueEntity> values = new HashMap<>();
+            for (ExpenseFieldValueEntity value : oldValues) values.put(value.fieldDefinitionId, value);
+            List<ConstantEntity> constants = database.constantDao().getAll();
+            runOnUiThread(() -> buildExpenseDialog(existingExpense, definitions, values, constants));
         });
     }
 
     private void buildExpenseDialog(ExpenseEntity existingExpense,
                                     List<ExpenseFieldDefinitionEntity> definitions,
-                                    Map<Integer, String> oldValues) {
+                                    Map<Integer, ExpenseFieldValueEntity> oldValues,
+                                    List<ConstantEntity> constants) {
         boolean editing = existingExpense != null;
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -217,7 +229,7 @@ public class ExpensesActivity extends AppCompatActivity {
         if (definitions != null && !definitions.isEmpty()) {
             for (ExpenseFieldDefinitionEntity definition : definitions) {
                 addFieldInput(fieldsContainer, fieldInputs, definition,
-                        oldValues.get(definition.id));
+                        oldValues.get(definition.id), constants);
             }
         }
 
@@ -258,24 +270,47 @@ public class ExpensesActivity extends AppCompatActivity {
                 .create();
 
         addFieldButton.setOnClickListener(v -> showCreateFieldDialog(definitions,
-                fieldsContainer, fieldInputs));
+                fieldsContainer, fieldInputs, constants));
 
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
                     List<ExpenseFieldValueEntity> valuesToSave = new ArrayList<>();
+                    Map<String, String> resolvedValues = buildFormulaVariables(fieldInputs, constants, null);
                     for (FieldInput field : fieldInputs) {
                         String value;
+                        String formula = null;
+                        String calculated = null;
                         if ("DATE".equals(field.definition.fieldType)) {
                             value = field.selectedDate == null ? ""
                                     : new SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
                                     .format(field.selectedDate.getTime());
                         } else {
                             value = field.input.getText().toString().trim();
+                            if (value.startsWith("=")) {
+                                formula = value;
+                                try {
+                                    calculated = FormulaEvaluator.evaluate(formula,
+                                            buildFormulaVariables(fieldInputs, constants, field));
+                                    value = calculated;
+                                    field.calculatedValue = calculated;
+                                    field.formulaExpression = formula;
+                                    resolvedValues.put(normalizeReference(field.definition.name), calculated);
+                                    resolvedValues.put(normalizeReference(field.definition.fieldKey), calculated);
+                                    if (field.formulaResultView != null) {
+                                        field.formulaResultView.setText("Результат: " + calculated);
+                                        field.formulaResultView.setVisibility(View.VISIBLE);
+                                    }
+                                } catch (IllegalArgumentException ex) {
+                                    field.input.setError(ex.getMessage());
+                                    Toast.makeText(this, "Ошибка в поле «" + field.definition.name + "»: " + ex.getMessage(), Toast.LENGTH_LONG).show();
+                                    return;
+                                }
+                            }
                         }
                         if (!value.isEmpty()) {
                             valuesToSave.add(new ExpenseFieldValueEntity(
                                     editing ? existingExpense.id : 0,
-                                    field.definition.id, value));
+                                    field.definition.id, value, formula, calculated));
                         }
                     }
                     ExpenseEntity expense = editing ? existingExpense
@@ -296,9 +331,11 @@ public class ExpensesActivity extends AppCompatActivity {
                         List<ExpenseFieldValueEntity> finalValues = new ArrayList<>();
                         for (ExpenseFieldValueEntity value : valuesToSave) {
                             finalValues.add(new ExpenseFieldValueEntity(
-                                    expenseId, value.fieldDefinitionId, value.value));
+                                    expenseId, value.fieldDefinitionId, value.value,
+                                    value.formulaExpression, value.calculatedValue));
                         }
                         if (!finalValues.isEmpty()) database.expenseFieldValueDao().insertAll(finalValues);
+                        FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(() -> {
                             dialog.dismiss();
                             loadExpenses();
@@ -309,7 +346,9 @@ public class ExpensesActivity extends AppCompatActivity {
     }
 
     private void addFieldInput(LinearLayout container, List<FieldInput> inputs,
-                               ExpenseFieldDefinitionEntity definition, String savedValue) {
+                               ExpenseFieldDefinitionEntity definition,
+                               ExpenseFieldValueEntity savedValue,
+                               List<ConstantEntity> constants) {
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
         block.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -333,16 +372,36 @@ public class ExpensesActivity extends AppCompatActivity {
         label.setTypeface(null, Typeface.BOLD);
         heading.addView(label, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button editField = new Button(this);
+        editField.setText("Изменить");
+        editField.setAllCaps(false);
+        editField.setTextSize(10);
+        editField.setTextColor(colorAccent);
+        editField.setMinHeight(0);
+        editField.setMinimumHeight(0);
+        editField.setMinWidth(0);
+        editField.setMinimumWidth(0);
+        editField.setPadding(dp(5), 0, dp(5), 0);
+        heading.addView(editField, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)));
         Button remove = new Button(this);
         remove.setText("Удалить");
         remove.setAllCaps(false);
-        remove.setTextSize(11);
+        remove.setTextSize(10);
         remove.setTextColor(colorDanger);
-        heading.addView(remove);
+        remove.setMinHeight(0);
+        remove.setMinimumHeight(0);
+        remove.setMinWidth(0);
+        remove.setMinimumWidth(0);
+        remove.setPadding(dp(5), 0, dp(5), 0);
+        heading.addView(remove, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)));
         block.addView(heading);
 
         FieldInput field = new FieldInput();
         field.definition = definition;
+        field.headingLabel = label;
+        editField.setOnClickListener(v -> showEditFieldDialog(definition, label, inputs));
         if ("DATE".equals(definition.fieldType)) {
             Button date = new Button(this);
             date.setAllCaps(false);
@@ -353,9 +412,10 @@ public class ExpensesActivity extends AppCompatActivity {
             Calendar selectedDate = null;
             SimpleDateFormat dateFormat =
                     new SimpleDateFormat("dd.MM.yyyy", Locale.getDefault());
-            if (savedValue != null && !savedValue.trim().isEmpty()) {
+            String savedText = savedValue == null ? null : savedValue.value;
+            if (savedText != null && !savedText.trim().isEmpty()) {
                 try {
-                    Date parsedDate = dateFormat.parse(savedValue);
+                    Date parsedDate = dateFormat.parse(savedText);
                     if (parsedDate != null) {
                         selectedDate = Calendar.getInstance();
                         selectedDate.setTime(parsedDate);
@@ -396,13 +456,108 @@ public class ExpensesActivity extends AppCompatActivity {
         } else {
             EditText input = new EditText(this);
             input.setSingleLine(true);
-            input.setHint("Необязательно");
-            input.setInputType("NUMBER".equals(definition.fieldType)
-                    ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
-                    : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-            if (savedValue != null) input.setText(savedValue);
+            input.setHint("Значение или формула");
+            // Текстовая клавиатура нужна и числовым полям, чтобы можно было вводить знак '='.
+            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            if (savedValue != null) {
+                field.formulaExpression = savedValue.formulaExpression;
+                field.calculatedValue = savedValue.calculatedValue;
+                input.setText(savedValue.formulaExpression != null
+                        ? savedValue.formulaExpression : savedValue.value);
+            }
             field.input = input;
             block.addView(input);
+
+            LinearLayout hintRow = new LinearLayout(this);
+            hintRow.setGravity(android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
+            TextView hintButton = new TextView(this);
+            hintButton.setText("ⓘ Как вводить формулу");
+            hintButton.setTextColor(colorSecondary);
+            hintButton.setTextSize(11);
+            hintButton.setPadding(dp(6), dp(3), dp(2), dp(3));
+            hintRow.addView(hintButton);
+            block.addView(hintRow);
+            hintButton.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("Ввод формул")
+                    .setMessage("Начните значение со знака =. Для подстановки поля или константы введите [ и выберите вариант из списка. После ввода формулы нажмите Enter для отображения результата\n\nПоддерживаются +, -, *, / и скобки.")
+                    .setPositiveButton("Понятно", null)
+                    .show());
+
+            TextView formulaMode = new TextView(this);
+            formulaMode.setText("РЕЖИМ ФОРМУЛЫ · введите [ для выбора поля или константы");
+            formulaMode.setTextColor(colorAccent);
+            formulaMode.setTextSize(12);
+            formulaMode.setVisibility(View.GONE);
+            LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            modeParams.topMargin = dp(3);
+            block.addView(formulaMode, modeParams);
+            field.formulaModeView = formulaMode;
+
+            attachFormulaAutocomplete(input, field, inputs, constants);
+
+            TextView resultView = new TextView(this);
+            resultView.setTextColor(Color.rgb(35, 125, 75));
+            resultView.setTextSize(13);
+            resultView.setVisibility(View.GONE);
+            field.formulaResultView = resultView;
+            block.addView(resultView);
+            if (field.formulaExpression != null && field.calculatedValue != null) {
+                resultView.setText("Результат: " + field.calculatedValue);
+                resultView.setVisibility(View.VISIBLE);
+            }
+
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    boolean formulaMode = s.length() > 0 && s.charAt(0) == '=';
+                    field.formulaModeView.setVisibility(formulaMode ? View.VISIBLE : View.GONE);
+                    if (!formulaMode && field.autocompletePopup != null
+                            && field.autocompletePopup.isShowing()) {
+                        field.autocompletePopup.dismiss();
+                    }
+                    if (formulaMode) {
+                        bg.setColor(Color.rgb(239, 245, 255));
+                        input.setTextColor(colorAccent);
+                        input.setTypeface(null, Typeface.BOLD);
+                    } else {
+                        bg.setColor(Color.rgb(247, 249, 252));
+                        input.setTextColor(colorText);
+                        input.setTypeface(null, Typeface.NORMAL);
+                        field.formulaExpression = null;
+                        field.calculatedValue = null;
+                        resultView.setVisibility(View.GONE);
+                    }
+                }
+                @Override public void afterTextChanged(Editable s) { }
+            });
+            // Восстановить подсветку для ранее сохранённой формулы.
+            if (input.getText().toString().startsWith("=")) {
+                formulaMode.setVisibility(View.VISIBLE);
+                input.setTextColor(colorAccent);
+                input.setTypeface(null, Typeface.BOLD);
+            }
+
+            input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            input.setOnEditorActionListener((v, actionId, event) -> {
+                String entered = input.getText().toString().trim();
+                if (actionId == EditorInfo.IME_ACTION_DONE && entered.startsWith("=")) {
+                    try {
+                        String result = FormulaEvaluator.evaluate(entered,
+                                buildFormulaVariables(inputs, constants, field));
+                        field.formulaExpression = entered;
+                        field.calculatedValue = result;
+                        resultView.setText("Результат: " + result);
+                        resultView.setVisibility(View.VISIBLE);
+                        input.setError(null);
+                    } catch (IllegalArgumentException ex) {
+                        input.setError(ex.getMessage());
+                        resultView.setVisibility(View.GONE);
+                    }
+                    return true;
+                }
+                return false;
+            });
         }
         inputs.add(field);
         remove.setOnClickListener(v -> new AlertDialog.Builder(this)
@@ -412,6 +567,7 @@ public class ExpensesActivity extends AppCompatActivity {
                 .setPositiveButton("Удалить", (d, which) -> {
                     databaseExecutor.execute(() -> {
                         database.expenseFieldDefinitionDao().deactivate(definition.id);
+                        FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(() -> {
                             inputs.remove(field);
                             container.removeView(block);
@@ -420,9 +576,216 @@ public class ExpensesActivity extends AppCompatActivity {
                 }).show());
     }
 
+    private void attachFormulaAutocomplete(EditText input, FieldInput currentField,
+                                            List<FieldInput> inputs,
+                                            List<ConstantEntity> constants) {
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (s.length() == 0 || s.charAt(0) != '=') {
+                    dismissFormulaAutocomplete(currentField);
+                    return;
+                }
+                int cursor = Math.max(0, input.getSelectionStart());
+                String text = s.subSequence(0, Math.min(cursor, s.length())).toString();
+                int opening = text.lastIndexOf('[');
+                if (opening < 0 || text.substring(opening).contains("]")) {
+                    dismissFormulaAutocomplete(currentField);
+                    return;
+                }
+                String query = text.substring(opening + 1).trim().toLowerCase(Locale.ROOT);
+                showFormulaAutocomplete(input, currentField, inputs, constants, opening, query);
+            }
+
+            @Override public void afterTextChanged(Editable editable) { }
+        });
+    }
+
+    private void showFormulaAutocomplete(EditText input, FieldInput currentField,
+                                         List<FieldInput> inputs,
+                                         List<ConstantEntity> constants,
+                                         int openingBracket, String query) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setBackgroundColor(Color.WHITE);
+
+        int count = 0;
+        for (FieldInput candidate : inputs) {
+            if (candidate == currentField || candidate.input == null
+                    || !"NUMBER".equals(candidate.definition.fieldType)) continue;
+            String name = candidate.definition.name;
+            if (name == null || !name.toLowerCase(Locale.ROOT).contains(query)) continue;
+            addAutocompleteItem(list, input, currentField, name, openingBracket);
+            count++;
+        }
+        if (constants != null) {
+            for (ConstantEntity constant : constants) {
+                if (constant.name == null || !constant.name.toLowerCase(Locale.ROOT).contains(query)) continue;
+                addAutocompleteItem(list, input, currentField, constant.name, openingBracket);
+                count++;
+            }
+        }
+
+        if (count == 0) {
+            dismissFormulaAutocomplete(currentField);
+            return;
+        }
+
+        if (currentField.autocompletePopup == null) {
+            currentField.autocompletePopup = new PopupWindow(this);
+            currentField.autocompletePopup.setFocusable(false);
+            currentField.autocompletePopup.setOutsideTouchable(true);
+            currentField.autocompletePopup.setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(Color.WHITE));
+            currentField.autocompletePopup.setElevation(dp(6));
+            currentField.autocompletePopup.setWidth(Math.max(input.getWidth(), dp(220)));
+            currentField.autocompletePopup.setHeight(LinearLayout.LayoutParams.WRAP_CONTENT);
+        }
+        currentField.autocompletePopup.setContentView(list);
+        currentField.autocompletePopup.setWidth(Math.max(input.getWidth(), dp(220)));
+        if (currentField.autocompletePopup.isShowing()) {
+            currentField.autocompletePopup.update(input, 0, 0,
+                    Math.max(input.getWidth(), dp(220)), dp(Math.min(count, 5) * 44));
+        } else if (input.hasFocus()) {
+            currentField.autocompletePopup.setHeight(dp(Math.min(count, 5) * 44));
+            currentField.autocompletePopup.showAsDropDown(input);
+        }
+    }
+
+    private void addAutocompleteItem(LinearLayout list, EditText input,
+                                     FieldInput currentField, String name,
+                                     int openingBracket) {
+        TextView item = new TextView(this);
+        item.setText(name);
+        item.setTextColor(colorText);
+        item.setTextSize(14);
+        item.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        item.setPadding(dp(12), 0, dp(12), 0);
+        list.addView(item, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
+        item.setOnClickListener(v -> {
+            Editable editable = input.getText();
+            int cursor = Math.max(0, input.getSelectionStart());
+            int end = Math.min(cursor, editable.length());
+            int start = Math.max(0, Math.min(openingBracket, end));
+            editable.replace(start, end, "[" + name + "]");
+            input.setSelection(Math.min(start + name.length() + 2, input.length()));
+            dismissFormulaAutocomplete(currentField);
+            input.requestFocus();
+        });
+    }
+
+    private void dismissFormulaAutocomplete(FieldInput field) {
+        if (field.autocompletePopup != null && field.autocompletePopup.isShowing()) {
+            field.autocompletePopup.dismiss();
+        }
+    }
+
+    private void showEditFieldDialog(ExpenseFieldDefinitionEntity definition, TextView headingLabel,
+                                     List<FieldInput> inputs) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), 0);
+
+        EditText nameInput = new EditText(this);
+        nameInput.setHint("Название поля");
+        nameInput.setText(definition.name);
+        form.addView(nameInput);
+
+        Spinner typeSpinner = new Spinner(this);
+        String[] typeLabels = {"Текст", "Число", "Дата"};
+        typeSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, typeLabels));
+        int selectedType = "NUMBER".equals(definition.fieldType) ? 1
+                : "DATE".equals(definition.fieldType) ? 2 : 0;
+        typeSpinner.setSelection(selectedType);
+        form.addView(typeSpinner);
+
+        EditText unitInput = new EditText(this);
+        unitInput.setHint("Единица измерения (необязательно)");
+        unitInput.setText(definition.unit == null ? "" : definition.unit);
+        form.addView(unitInput);
+        typeSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view,
+                                                 int position, long id) {
+                unitInput.setVisibility(position == 2 ? View.GONE : View.VISIBLE);
+                if (position == 2) unitInput.setText("");
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+
+        AlertDialog editDialog = new AlertDialog.Builder(this)
+                .setTitle("Редактировать поле")
+                .setView(form)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null)
+                .create();
+        editDialog.setOnShowListener(ignored -> editDialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String newName = nameInput.getText().toString().trim();
+                    if (newName.isEmpty()) {
+                        nameInput.setError("Введите название");
+                        return;
+                    }
+                    String oldType = definition.fieldType;
+                    definition.name = newName;
+                    int typePosition = typeSpinner.getSelectedItemPosition();
+                    definition.fieldType = typePosition == 1 ? "NUMBER"
+                            : typePosition == 2 ? "DATE" : "TEXT";
+                    String unit = unitInput.getText().toString().trim();
+                    definition.unit = "DATE".equals(definition.fieldType) || unit.isEmpty() ? null : unit;
+                    databaseExecutor.execute(() -> {
+                        database.expenseFieldDefinitionDao().update(definition);
+                        FormulaRecalculator.recalculateAll(database);
+                        runOnUiThread(() -> {
+                            headingLabel.setText(definition.name + ("DATE".equals(definition.fieldType)
+                                    || definition.unit == null || definition.unit.trim().isEmpty()
+                                    ? "" : " (" + definition.unit + ")"));
+                            if (!oldType.equals(definition.fieldType)) {
+                                Toast.makeText(this,
+                                        "Тип поля сохранён. Новый тип будет применён при следующем открытии формы расхода.",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                            editDialog.dismiss();
+                        });
+                    });
+                }));
+        editDialog.show();
+    }
+
+    private String normalizeReference(String name) {
+        return name == null ? "" : name.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private Map<String, String> buildFormulaVariables(List<FieldInput> inputs,
+                                                       List<ConstantEntity> constants,
+                                                       FieldInput excluded) {
+        Map<String, String> variables = new HashMap<>();
+        if (constants != null) {
+            for (ConstantEntity constant : constants) {
+                if (constant.name != null && constant.value != null) {
+                    variables.put(normalizeReference(constant.name), constant.value);
+                }
+            }
+        }
+        for (FieldInput item : inputs) {
+            if (item == excluded || item.input == null) continue;
+            String raw = item.input.getText().toString().trim();
+            String value = item.calculatedValue != null && raw.startsWith("=")
+                    ? item.calculatedValue : raw;
+            if (!value.isEmpty() && !value.startsWith("=")) {
+                variables.put(normalizeReference(item.definition.name), value);
+                variables.put(normalizeReference(item.definition.fieldKey), value);
+            }
+        }
+        return variables;
+    }
+
     private void showCreateFieldDialog(List<ExpenseFieldDefinitionEntity> definitions,
                                        LinearLayout fieldsContainer,
-                                       List<FieldInput> inputs) {
+                                       List<FieldInput> inputs,
+                                       List<ConstantEntity> constants) {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), 0);
@@ -469,9 +832,10 @@ public class ExpensesActivity extends AppCompatActivity {
                             false, definitions.size());
                     databaseExecutor.execute(() -> {
                         definition.id = (int) database.expenseFieldDefinitionDao().insert(definition);
+                        FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(() -> {
                             definitions.add(definition);
-                            addFieldInput(fieldsContainer, inputs, definition, null);
+                            addFieldInput(fieldsContainer, inputs, definition, null, constants);
                             createDialog.dismiss();
                         });
                     });
@@ -590,7 +954,7 @@ public class ExpensesActivity extends AppCompatActivity {
             LinearLayout.LayoutParams buttonsParams =
                     new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
-                            dp(34)
+                            dp(30)
                     );
 
             buttonsParams.topMargin = dp(9);
@@ -600,7 +964,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
             editButton.setText("Изменить");
             editButton.setAllCaps(false);
-            editButton.setTextSize(12);
+            editButton.setTextSize(11);
             editButton.setTextColor(Color.rgb(55, 101, 165));
             editButton.setPadding(dp(4), 0, dp(4), 0);
             editButton.setMinHeight(0);
@@ -617,7 +981,7 @@ public class ExpensesActivity extends AppCompatActivity {
             LinearLayout.LayoutParams editParams =
                     new LinearLayout.LayoutParams(
                             0,
-                            dp(34),
+                            dp(30),
                             1
                     );
 
@@ -634,7 +998,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
             deleteButton.setText("Удалить");
             deleteButton.setAllCaps(false);
-            deleteButton.setTextSize(12);
+            deleteButton.setTextSize(11);
             deleteButton.setTextColor(Color.rgb(196, 79, 91));
             deleteButton.setPadding(dp(4), 0, dp(4), 0);
             deleteButton.setMinHeight(0);
@@ -651,7 +1015,7 @@ public class ExpensesActivity extends AppCompatActivity {
             LinearLayout.LayoutParams deleteParams =
                     new LinearLayout.LayoutParams(
                             0,
-                            dp(34),
+                            dp(30),
                             1
                     );
 
@@ -817,8 +1181,10 @@ public class ExpensesActivity extends AppCompatActivity {
                 .setPositiveButton("Удалить", (d, which) ->
                         databaseExecutor.execute(() -> {
                             database.constantDao().delete(constant);
+                            FormulaRecalculator.recalculateAll(database);
                             runOnUiThread(() -> {
                                 parentDialog.dismiss();
+                                loadExpenses();
                                 showConstantsDialog();
                             });
                         }))
@@ -915,9 +1281,11 @@ public class ExpensesActivity extends AppCompatActivity {
                         } else {
                             database.constantDao().update(constant);
                         }
+                        FormulaRecalculator.recalculateAll(database);
 
                         runOnUiThread(() -> {
                             editDialog.dismiss();
+                            loadExpenses();
                             if (onSaved != null) onSaved.run();
                         });
                     });

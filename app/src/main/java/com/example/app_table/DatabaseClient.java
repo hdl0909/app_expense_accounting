@@ -103,6 +103,15 @@ public class DatabaseClient {
                 }
             };
 
+    private static final Migration MIGRATION_6_7 =
+            new Migration(6, 7) {
+                @Override
+                public void migrate(SupportSQLiteDatabase db) {
+                    db.execSQL("ALTER TABLE expense_field_values ADD COLUMN formulaExpression TEXT");
+                    db.execSQL("ALTER TABLE expense_field_values ADD COLUMN calculatedValue TEXT");
+                }
+            };
+
     private DatabaseClient(Context context) {
 
         database = Room.databaseBuilder(
@@ -113,7 +122,8 @@ public class DatabaseClient {
                 .addMigrations(
                         MIGRATION_3_4,
                         MIGRATION_4_5,
-                        MIGRATION_5_6
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
                 )
                 .build();
     }
