@@ -15,26 +15,27 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-public class BackupManager {
+/**
+ * Экспорт и восстановление всех пользовательских данных приложения.
+ *
+ * Версия 1 — старый формат без пользовательских полей расходов,
+ * значений полей и глобальных констант.
+ * Версия 2 — полный формат, включая формулы.
+ */
+public final class BackupManager {
 
-    private static final int BACKUP_VERSION = 1;
+    private static final int BACKUP_VERSION = 2;
+    private static final int MIN_SUPPORTED_VERSION = 1;
 
     private BackupManager() {
     }
 
-    /**
-     * Создаёт JSON-резервную копию базы данных
-     * и записывает её в выбранный пользователем файл.
-     */
     public static void createBackup(Context context, Uri uri) throws Exception {
         if (uri == null) {
             throw new IllegalArgumentException("Не выбран файл для сохранения.");
         }
 
-        AppDatabase database = DatabaseClient
-                .getInstance(context)
-                .getDatabase();
-
+        AppDatabase database = DatabaseClient.getInstance(context).getDatabase();
         JSONObject backup = new JSONObject();
 
         database.runInTransaction(() -> {
@@ -43,273 +44,321 @@ public class BackupManager {
                 backup.put("createdAt", System.currentTimeMillis());
 
                 backup.put("objects", objectsToJson(
-                        database.expenseObjectDao().getAllForBackup()
-                ));
-
+                        database.expenseObjectDao().getAllForBackup()));
                 backup.put("metadata", metadataToJson(
-                        database.metadataDao().getAllForBackup()
-                ));
-
+                        database.metadataDao().getAllForBackup()));
                 backup.put("categories", categoriesToJson(
-                        database.expenseCategoryDao().getAllForBackup()
-                ));
-
+                        database.expenseCategoryDao().getAllForBackup()));
                 backup.put("expenses", expensesToJson(
-                        database.expenseDao().getAllForBackup()
-                ));
-
+                        database.expenseDao().getAllForBackup()));
+                backup.put("fieldDefinitions", fieldDefinitionsToJson(
+                        database.expenseFieldDefinitionDao().getAllForBackup()));
+                backup.put("fieldValues", fieldValuesToJson(
+                        database.expenseFieldValueDao().getAllForBackup()));
+                backup.put("constants", constantsToJson(
+                        database.constantDao().getAll()));
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
         });
 
-        try (OutputStream output = context.getContentResolver()
-                .openOutputStream(uri, "wt")) {
-
+        try (OutputStream output = context.getContentResolver().openOutputStream(uri, "wt")) {
             if (output == null) {
                 throw new Exception("Не удалось открыть файл для записи.");
             }
-
             output.write(backup.toString(2).getBytes(StandardCharsets.UTF_8));
             output.flush();
         }
     }
 
-    /**
-     * Восстанавливает базу данных из JSON-файла.
-     * Сначала проверяет структуру и связи, затем заменяет данные
-     * в одной транзакции.
-     */
     public static void restoreBackup(Context context, Uri uri) throws Exception {
         if (uri == null) {
             throw new IllegalArgumentException("Не выбран файл резервной копии.");
         }
 
-        String json = readFile(context, uri);
-        JSONObject backup = new JSONObject(json);
-
+        JSONObject backup = new JSONObject(readFile(context, uri));
         int version = backup.getInt("backupVersion");
-
-        if (version != BACKUP_VERSION) {
-            throw new Exception(
-                    "Неподдерживаемая версия резервной копии: " + version
-            );
+        if (version < MIN_SUPPORTED_VERSION || version > BACKUP_VERSION) {
+            throw new Exception("Неподдерживаемая версия резервной копии: " + version);
         }
 
-        // Сначала полностью разбираем и проверяем файл.
-        // До завершения проверки текущая база не изменяется.
-        List<ExpenseObjectEntity> objects =
-                parseObjects(backup.getJSONArray("objects"));
+        // В старом формате этих массивов нет — для них используем пустые списки.
+        List<ExpenseObjectEntity> objects = parseObjects(backup.getJSONArray("objects"));
+        List<MetadataEntity> metadata = parseMetadata(backup.getJSONArray("metadata"));
+        List<ExpenseCategoryEntity> categories = parseCategories(backup.getJSONArray("categories"));
+        List<ExpenseEntity> expenses = parseExpenses(backup.getJSONArray("expenses"));
 
-        List<MetadataEntity> metadata =
-                parseMetadata(backup.getJSONArray("metadata"));
+        List<ExpenseFieldDefinitionEntity> definitions =
+                version >= 2 && backup.has("fieldDefinitions")
+                        ? parseFieldDefinitions(backup.getJSONArray("fieldDefinitions"))
+                        : new ArrayList<>();
 
-        List<ExpenseCategoryEntity> categories =
-                parseCategories(backup.getJSONArray("categories"));
+        List<ExpenseFieldValueEntity> values =
+                version >= 2 && backup.has("fieldValues")
+                        ? parseFieldValues(backup.getJSONArray("fieldValues"))
+                        : new ArrayList<>();
 
-        List<ExpenseEntity> expenses =
-                parseExpenses(backup.getJSONArray("expenses"));
+        List<ConstantEntity> constants =
+                version >= 2 && backup.has("constants")
+                        ? parseConstants(backup.getJSONArray("constants"))
+                        : new ArrayList<>();
 
-        validateData(objects, metadata, categories, expenses);
+        validateData(objects, metadata, categories, expenses, definitions, values, constants);
 
-        AppDatabase database = DatabaseClient
-                .getInstance(context)
-                .getDatabase();
+        AppDatabase database = DatabaseClient.getInstance(context).getDatabase();
 
-        // Полная замена данных выполняется атомарно.
-        // Если операция завершится ошибкой, Room откатит транзакцию.
+        // Сначала удаляем дочерние записи, затем родительские.
+        // Восстановление полностью атомарное: при ошибке Room откатит транзакцию.
         database.runInTransaction(() -> {
+            database.expenseFieldValueDao().deleteAllForBackup();
             database.expenseDao().deleteAllForBackup();
-            database.metadataDao().deleteAllForBackup();
+            database.expenseFieldDefinitionDao().deleteAllForBackup();
             database.expenseCategoryDao().deleteAllForBackup();
+            database.metadataDao().deleteAllForBackup();
             database.expenseObjectDao().deleteAllForBackup();
+            database.constantDao().deleteAllForBackup();
 
             database.expenseObjectDao().insertAllForBackup(objects);
             database.metadataDao().insertAllForBackup(metadata);
             database.expenseCategoryDao().insertAllForBackup(categories);
+            database.expenseFieldDefinitionDao().insertAllForBackup(definitions);
             database.expenseDao().insertAllForBackup(expenses);
+            database.expenseFieldValueDao().insertAllForBackup(values);
+            database.constantDao().insertAllForBackup(constants);
         });
+
+        // Пересчитываем формулы только после восстановления всех полей и констант.
+        FormulaRecalculator.recalculateAll(database);
     }
 
-    private static JSONArray objectsToJson(
-            List<ExpenseObjectEntity> items
-    ) throws Exception {
+    private static JSONArray objectsToJson(List<ExpenseObjectEntity> items) throws Exception {
         JSONArray array = new JSONArray();
-
         for (ExpenseObjectEntity item : items) {
-            JSONObject object = new JSONObject();
-            object.put("id", item.id);
-            object.put("name", item.name);
-            array.put(object);
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("name", item.name);
+            array.put(json);
         }
-
         return array;
     }
 
-    private static JSONArray metadataToJson(
-            List<MetadataEntity> items
-    ) throws Exception {
+    private static JSONArray metadataToJson(List<MetadataEntity> items) throws Exception {
         JSONArray array = new JSONArray();
-
         for (MetadataEntity item : items) {
-            JSONObject object = new JSONObject();
-            object.put("id", item.id);
-            object.put("objectId", item.objectId);
-            object.put("key", item.key);
-            object.put("value", item.value);
-            array.put(object);
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("objectId", item.objectId);
+            json.put("key", item.key);
+            json.put("value", item.value);
+            array.put(json);
         }
-
         return array;
     }
 
-    private static JSONArray categoriesToJson(
-            List<ExpenseCategoryEntity> items
-    ) throws Exception {
+    private static JSONArray categoriesToJson(List<ExpenseCategoryEntity> items) throws Exception {
         JSONArray array = new JSONArray();
-
         for (ExpenseCategoryEntity item : items) {
-            JSONObject object = new JSONObject();
-            object.put("id", item.id);
-            object.put("objectId", item.objectId);
-            object.put("name", item.name);
-            array.put(object);
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("objectId", item.objectId);
+            json.put("name", item.name);
+            array.put(json);
         }
-
         return array;
     }
 
-    private static JSONArray expensesToJson(
-            List<ExpenseEntity> items
-    ) throws Exception {
+    private static JSONArray expensesToJson(List<ExpenseEntity> items) throws Exception {
         JSONArray array = new JSONArray();
-
         for (ExpenseEntity item : items) {
-            JSONObject object = new JSONObject();
-            object.put("id", item.id);
-            object.put("categoryId", item.categoryId);
-            object.put("amount", item.amount);
-            object.put("date", item.date);
-
-            if (item.description == null) {
-                object.put("description", JSONObject.NULL);
-            } else {
-                object.put("description", item.description);
-            }
-
-            array.put(object);
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("categoryId", item.categoryId);
+            json.put("amount", item.amount);
+            json.put("date", item.date);
+            putNullable(json, "description", item.description);
+            array.put(json);
         }
-
         return array;
     }
 
-    private static List<ExpenseObjectEntity> parseObjects(
-            JSONArray array
-    ) throws Exception {
+    private static JSONArray fieldDefinitionsToJson(
+            List<ExpenseFieldDefinitionEntity> items) throws Exception {
+        JSONArray array = new JSONArray();
+        for (ExpenseFieldDefinitionEntity item : items) {
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("categoryId", item.categoryId);
+            putNullable(json, "name", item.name);
+            putNullable(json, "fieldKey", item.fieldKey);
+            putNullable(json, "fieldType", item.fieldType);
+            putNullable(json, "unit", item.unit);
+            json.put("isRequired", item.isRequired);
+            json.put("isActive", item.isActive);
+            json.put("sortOrder", item.sortOrder);
+            array.put(json);
+        }
+        return array;
+    }
+
+    private static JSONArray fieldValuesToJson(List<ExpenseFieldValueEntity> items)
+            throws Exception {
+        JSONArray array = new JSONArray();
+        for (ExpenseFieldValueEntity item : items) {
+            JSONObject json = new JSONObject();
+            json.put("expenseId", item.expenseId);
+            json.put("fieldDefinitionId", item.fieldDefinitionId);
+            putNullable(json, "value", item.value);
+            putNullable(json, "formulaExpression", item.formulaExpression);
+            putNullable(json, "calculatedValue", item.getCalculatedValue());
+            array.put(json);
+        }
+        return array;
+    }
+
+    private static JSONArray constantsToJson(List<ConstantEntity> items) throws Exception {
+        JSONArray array = new JSONArray();
+        for (ConstantEntity item : items) {
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            putNullable(json, "name", item.name);
+            putNullable(json, "value", item.value);
+            putNullable(json, "unit", item.unit);
+            array.put(json);
+        }
+        return array;
+    }
+
+    private static void putNullable(JSONObject json, String key, String value)
+            throws Exception {
+        json.put(key, value == null ? JSONObject.NULL : value);
+    }
+
+    private static String nullableString(JSONObject json, String key) throws Exception {
+        if (!json.has(key) || json.isNull(key)) return null;
+        return json.getString(key);
+    }
+
+    private static List<ExpenseObjectEntity> parseObjects(JSONArray array) throws Exception {
         List<ExpenseObjectEntity> result = new ArrayList<>();
-
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.getJSONObject(i);
-
-            ExpenseObjectEntity entity =
-                    new ExpenseObjectEntity(item.getString("name"));
-
+            ExpenseObjectEntity entity = new ExpenseObjectEntity(item.getString("name"));
             entity.id = item.getInt("id");
             result.add(entity);
         }
-
         return result;
     }
 
-    private static List<MetadataEntity> parseMetadata(
-            JSONArray array
-    ) throws Exception {
+    private static List<MetadataEntity> parseMetadata(JSONArray array) throws Exception {
         List<MetadataEntity> result = new ArrayList<>();
-
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.getJSONObject(i);
-
             MetadataEntity entity = new MetadataEntity(
-                    item.getInt("objectId"),
-                    item.getString("key"),
-                    item.getString("value")
-            );
-
+                    item.getInt("objectId"), item.getString("key"), item.getString("value"));
             entity.id = item.getInt("id");
             result.add(entity);
         }
-
         return result;
     }
 
-    private static List<ExpenseCategoryEntity> parseCategories(
-            JSONArray array
-    ) throws Exception {
+    private static List<ExpenseCategoryEntity> parseCategories(JSONArray array) throws Exception {
         List<ExpenseCategoryEntity> result = new ArrayList<>();
-
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.getJSONObject(i);
-
             ExpenseCategoryEntity entity = new ExpenseCategoryEntity(
-                    item.getInt("objectId"),
-                    item.getString("name")
-            );
-
+                    item.getInt("objectId"), item.getString("name"));
             entity.id = item.getInt("id");
             result.add(entity);
         }
-
         return result;
     }
 
-    private static List<ExpenseEntity> parseExpenses(
-            JSONArray array
-    ) throws Exception {
+    private static List<ExpenseEntity> parseExpenses(JSONArray array) throws Exception {
         List<ExpenseEntity> result = new ArrayList<>();
-
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.getJSONObject(i);
-
-            Object descriptionValue = item.get("description");
-            String description = descriptionValue == JSONObject.NULL
-                    ? null
-                    : item.getString("description");
-
             ExpenseEntity entity = new ExpenseEntity(
                     item.getInt("categoryId"),
                     item.getLong("amount"),
                     item.getLong("date"),
-                    description
-            );
-
+                    nullableString(item, "description"));
             entity.id = item.getInt("id");
             result.add(entity);
         }
-
         return result;
     }
 
-    /**
-     * Проверяет уникальность ID и корректность внешних ключей.
-     */
+    private static List<ExpenseFieldDefinitionEntity> parseFieldDefinitions(JSONArray array)
+            throws Exception {
+        List<ExpenseFieldDefinitionEntity> result = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            ExpenseFieldDefinitionEntity entity = new ExpenseFieldDefinitionEntity(
+                    item.getInt("categoryId"),
+                    nullableString(item, "name"),
+                    nullableString(item, "fieldKey"),
+                    nullableString(item, "fieldType"),
+                    nullableString(item, "unit"),
+                    item.optBoolean("isRequired", false),
+                    item.optInt("sortOrder", 0));
+            entity.id = item.getInt("id");
+            entity.isActive = item.optBoolean("isActive", true);
+            result.add(entity);
+        }
+        return result;
+    }
+
+    private static List<ExpenseFieldValueEntity> parseFieldValues(JSONArray array)
+            throws Exception {
+        List<ExpenseFieldValueEntity> result = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            result.add(new ExpenseFieldValueEntity(
+                    item.getInt("expenseId"),
+                    item.getInt("fieldDefinitionId"),
+                    nullableString(item, "value"),
+                    nullableString(item, "formulaExpression"),
+                    nullableString(item, "calculatedValue")));
+        }
+        return result;
+    }
+
+    private static List<ConstantEntity> parseConstants(JSONArray array) throws Exception {
+        List<ConstantEntity> result = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            ConstantEntity entity = new ConstantEntity(
+                    nullableString(item, "name"),
+                    nullableString(item, "value"),
+                    nullableString(item, "unit"));
+            entity.id = item.getInt("id");
+            result.add(entity);
+        }
+        return result;
+    }
+
     private static void validateData(
             List<ExpenseObjectEntity> objects,
             List<MetadataEntity> metadata,
             List<ExpenseCategoryEntity> categories,
-            List<ExpenseEntity> expenses
-    ) throws Exception {
+            List<ExpenseEntity> expenses,
+            List<ExpenseFieldDefinitionEntity> definitions,
+            List<ExpenseFieldValueEntity> values,
+            List<ConstantEntity> constants) throws Exception {
 
         Set<Integer> objectIds = new HashSet<>();
         Set<Integer> metadataIds = new HashSet<>();
         Set<Integer> categoryIds = new HashSet<>();
         Set<Integer> expenseIds = new HashSet<>();
+        Set<Integer> definitionIds = new HashSet<>();
+        Set<Integer> constantIds = new HashSet<>();
+        Set<String> constantNames = new HashSet<>();
 
         for (ExpenseObjectEntity item : objects) {
             if (item.id <= 0 || !objectIds.add(item.id) || item.name == null) {
                 throw new Exception("Некорректные данные объектов в резервной копии.");
             }
         }
-
         for (MetadataEntity item : metadata) {
             if (item.id <= 0 || !metadataIds.add(item.id)
                     || !objectIds.contains(item.objectId)
@@ -317,39 +366,51 @@ public class BackupManager {
                 throw new Exception("Некорректные дополнительные поля в резервной копии.");
             }
         }
-
         for (ExpenseCategoryEntity item : categories) {
             if (item.id <= 0 || !categoryIds.add(item.id)
-                    || !objectIds.contains(item.objectId)
-                    || item.name == null) {
+                    || !objectIds.contains(item.objectId) || item.name == null) {
                 throw new Exception("Некорректные категории в резервной копии.");
             }
         }
-
         for (ExpenseEntity item : expenses) {
             if (item.id <= 0 || !expenseIds.add(item.id)
                     || !categoryIds.contains(item.categoryId)) {
                 throw new Exception("Некорректные расходы в резервной копии.");
             }
         }
+        for (ExpenseFieldDefinitionEntity item : definitions) {
+            if (item.id <= 0 || !definitionIds.add(item.id)
+                    || !categoryIds.contains(item.categoryId)
+                    || item.fieldKey == null || item.fieldKey.trim().isEmpty()) {
+                throw new Exception("Некорректные определения полей в резервной копии.");
+            }
+        }
+        for (ExpenseFieldValueEntity item : values) {
+            if (!expenseIds.contains(item.expenseId)
+                    || !definitionIds.contains(item.fieldDefinitionId)) {
+                throw new Exception("Значение поля ссылается на отсутствующий расход или поле.");
+            }
+        }
+        for (ConstantEntity item : constants) {
+            if (item.id <= 0 || !constantIds.add(item.id)
+                    || item.name == null || item.name.trim().isEmpty()
+                    || !constantNames.add(item.name.trim().toLowerCase(java.util.Locale.ROOT))) {
+                throw new Exception("Некорректные глобальные константы в резервной копии.");
+            }
+        }
     }
 
     private static String readFile(Context context, Uri uri) throws Exception {
-        try (InputStream input = context.getContentResolver()
-                .openInputStream(uri);
+        try (InputStream input = context.getContentResolver().openInputStream(uri);
              ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-
             if (input == null) {
                 throw new Exception("Не удалось открыть файл резервной копии.");
             }
-
             byte[] buffer = new byte[8192];
             int length;
-
             while ((length = input.read(buffer)) != -1) {
                 output.write(buffer, 0, length);
             }
-
             return output.toString(StandardCharsets.UTF_8.name());
         }
     }

@@ -5,6 +5,7 @@ import androidx.room.Delete;
 import androidx.room.Insert;
 import androidx.room.Query;
 import androidx.room.Update;
+import androidx.room.OnConflictStrategy;
 
 import java.util.List;
 
@@ -28,4 +29,11 @@ public interface ConstantDao {
 
     @Delete
     void delete(ConstantEntity constant);
+
+
+    @Query("DELETE FROM app_constants")
+    void deleteAllForBackup();
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    void insertAllForBackup(List<ConstantEntity> constants);
 }
