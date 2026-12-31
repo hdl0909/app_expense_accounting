@@ -112,6 +112,23 @@ public class DatabaseClient {
                 }
             };
 
+    private static final Migration MIGRATION_7_8 =
+            new Migration(7, 8) {
+                @Override
+                public void migrate(SupportSQLiteDatabase db) {
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `expense_attachments` (" +
+                            "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                            "`expenseId` INTEGER NOT NULL, " +
+                            "`fileName` TEXT, `mimeType` TEXT, `relativePath` TEXT, " +
+                            "`fileSize` INTEGER NOT NULL, " +
+                            "FOREIGN KEY(`expenseId`) REFERENCES `expenses`(`id`) " +
+                            "ON UPDATE NO ACTION ON DELETE CASCADE)");
+                    db.execSQL("CREATE INDEX IF NOT EXISTS " +
+                            "`index_expense_attachments_expenseId` " +
+                            "ON `expense_attachments` (`expenseId`)");
+                }
+            };
+
     private DatabaseClient(Context context) {
 
         database = Room.databaseBuilder(
@@ -123,7 +140,8 @@ public class DatabaseClient {
                         MIGRATION_3_4,
                         MIGRATION_4_5,
                         MIGRATION_5_6,
-                        MIGRATION_6_7
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
                 )
                 .build();
     }

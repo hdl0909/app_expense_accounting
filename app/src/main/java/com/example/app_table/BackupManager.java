@@ -14,6 +14,10 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import android.util.Base64;
 
 /**
  * Экспорт и восстановление всех пользовательских данных приложения.
@@ -24,7 +28,7 @@ import java.util.Set;
  */
 public final class BackupManager {
 
-    private static final int BACKUP_VERSION = 2;
+    private static final int BACKUP_VERSION = 3;
     private static final int MIN_SUPPORTED_VERSION = 1;
 
     private BackupManager() {
@@ -57,6 +61,8 @@ public final class BackupManager {
                         database.expenseFieldValueDao().getAllForBackup()));
                 backup.put("constants", constantsToJson(
                         database.constantDao().getAll()));
+                backup.put("attachments", attachmentsToJson(context,
+                        database.expenseAttachmentDao().getAll()));
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -106,6 +112,8 @@ public final class BackupManager {
         validateData(objects, metadata, categories, expenses, definitions, values, constants);
 
         AppDatabase database = DatabaseClient.getInstance(context).getDatabase();
+        JSONArray attachmentJson = version >= 3 && backup.has("attachments")
+                ? backup.getJSONArray("attachments") : new JSONArray();
 
         // Сначала удаляем дочерние записи, затем родительские.
         // Восстановление полностью атомарное: при ошибке Room откатит транзакцию.
@@ -117,6 +125,7 @@ public final class BackupManager {
             database.metadataDao().deleteAllForBackup();
             database.expenseObjectDao().deleteAllForBackup();
             database.constantDao().deleteAllForBackup();
+            database.expenseAttachmentDao().deleteAllForBackup();
 
             database.expenseObjectDao().insertAllForBackup(objects);
             database.metadataDao().insertAllForBackup(metadata);
@@ -126,6 +135,8 @@ public final class BackupManager {
             database.expenseFieldValueDao().insertAllForBackup(values);
             database.constantDao().insertAllForBackup(constants);
         });
+
+        restoreAttachments(context, database, attachmentJson);
 
         // Пересчитываем формулы только после восстановления всех полей и констант.
         FormulaRecalculator.recalculateAll(database);
@@ -398,6 +409,56 @@ public final class BackupManager {
                 throw new Exception("Некорректные глобальные константы в резервной копии.");
             }
         }
+    }
+
+    private static JSONArray attachmentsToJson(
+            Context context, List<ExpenseAttachmentEntity> items) throws Exception {
+        JSONArray array = new JSONArray();
+        for (ExpenseAttachmentEntity item : items) {
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("expenseId", item.expenseId);
+            json.put("fileName", item.fileName);
+            json.put("mimeType", item.mimeType);
+            json.put("fileSize", item.fileSize);
+            File file = AttachmentStorage.resolve(context, item.relativePath);
+            if (!file.exists()) throw new Exception("Не найден файл вложения: " + item.fileName);
+            try (FileInputStream input = new FileInputStream(file);
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                json.put("content", Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP));
+            }
+            array.put(json);
+        }
+        return array;
+    }
+
+    private static void restoreAttachments(
+            Context context, AppDatabase database, JSONArray array) throws Exception {
+        List<ExpenseAttachmentEntity> restored = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject json = array.getJSONObject(i);
+            int expenseId = json.getInt("expenseId");
+            String fileName = json.getString("fileName");
+            String mimeType = json.getString("mimeType");
+            byte[] bytes = Base64.decode(json.getString("content"), Base64.DEFAULT);
+            String extension = "";
+            int dot = fileName.lastIndexOf('.');
+            if (dot >= 0) extension = fileName.substring(dot).replaceAll("[^A-Za-z0-9.]", "");
+            File file = new File(AttachmentStorage.directory(context),
+                    java.util.UUID.randomUUID().toString() + extension);
+            try (FileOutputStream output = new FileOutputStream(file)) {
+                output.write(bytes);
+            }
+            ExpenseAttachmentEntity item = new ExpenseAttachmentEntity(
+                    expenseId, fileName, mimeType,
+                    "expense_attachments/" + file.getName(), file.length());
+            item.id = json.getInt("id");
+            restored.add(item);
+        }
+        database.expenseAttachmentDao().insertAllForBackup(restored);
     }
 
     private static String readFile(Context context, Uri uri) throws Exception {
