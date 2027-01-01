@@ -1308,6 +1308,11 @@ public class ExpensesActivity extends AppCompatActivity {
             return;
         }
 
+        // Состояние сворачивания хранится отдельно для каждой карточки и категории.
+        // Используем ID расхода, а не позицию в списке: сортировка и фильтры не сбивают состояние.
+        SharedPreferences cardUiPreferences =
+                getSharedPreferences("expense_card_ui", MODE_PRIVATE);
+
         for (ExpenseEntity expense : visibleExpenses) {
 
             LinearLayout card = new LinearLayout(this);
@@ -1338,16 +1343,43 @@ public class ExpensesActivity extends AppCompatActivity {
 
             cardParams.bottomMargin = dp(10);
 
-            // Заголовок и содержимое карточки.
+            // Заголовок карточки и треугольник сворачивания.
+            LinearLayout header = new LinearLayout(this);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
             TextView title = new TextView(this);
             title.setText("Расход №" + (expenses.indexOf(expense) + 1));
             title.setTextSize(16);
             title.setTextColor(Color.rgb(38, 54, 75));
             title.setTypeface(null, Typeface.BOLD);
-            card.addView(title);
+            header.addView(title, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+            TextView collapseButton = new TextView(this);
+            collapseButton.setTextSize(18);
+            collapseButton.setTextColor(colorAccent);
+            collapseButton.setGravity(android.view.Gravity.CENTER);
+            collapseButton.setContentDescription("Свернуть или развернуть карточку");
+            collapseButton.setPadding(dp(10), dp(2), dp(2), dp(2));
+            header.addView(collapseButton, new LinearLayout.LayoutParams(
+                    dp(38), dp(34)));
+            card.addView(header);
 
             LinearLayout content = new LinearLayout(this);
             content.setOrientation(LinearLayout.VERTICAL);
+
+            String collapsedKey = "collapsed_" + categoryId + "_" + expense.id;
+            boolean initiallyCollapsed = cardUiPreferences.getBoolean(collapsedKey, false);
+            content.setVisibility(initiallyCollapsed ? View.GONE : View.VISIBLE);
+            collapseButton.setText(initiallyCollapsed ? "▶" : "▼");
+            collapseButton.setOnClickListener(v -> {
+                boolean collapse = content.getVisibility() == View.VISIBLE;
+                content.setVisibility(collapse ? View.GONE : View.VISIBLE);
+                collapseButton.setText(collapse ? "▶" : "▼");
+                cardUiPreferences.edit().putBoolean(collapsedKey, collapse).apply();
+            });
+
             card.addView(content);
 
             List<String> displayValues = expenseValuesForDisplay.get(expense.id);
