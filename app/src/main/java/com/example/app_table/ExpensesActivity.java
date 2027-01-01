@@ -5,8 +5,16 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import androidx.core.content.FileProvider;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import java.io.File;
 import android.app.DatePickerDialog;
+import android.app.TimePickerDialog;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.Manifest;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -26,10 +34,12 @@ import android.widget.ArrayAdapter;
 import android.widget.TextView;
 import android.widget.AdapterView;
 import android.widget.Toast;
+import android.widget.TimePicker;
 import android.widget.CheckBox;
 import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.json.JSONException;
 
 import androidx.activity.EdgeToEdge;
 import androidx.appcompat.app.AppCompatActivity;
@@ -91,6 +101,7 @@ public class ExpensesActivity extends AppCompatActivity {
     private boolean filtersActive = false;
 
     private Button hideAllExpensesButton;
+    private Button addReminderButton;
     private boolean allExpensesHidden = false;
 
     private int categoryId;
@@ -150,6 +161,11 @@ public class ExpensesActivity extends AppCompatActivity {
 
         if (categoryName != null) {
             categoryNameTitle.setText(categoryName);
+        }
+
+        addReminderButton = findViewById(R.id.addReminderButton);
+        if (addReminderButton != null) {
+            addReminderButton.setOnClickListener(v -> showRemindersDialog());
         }
 
         Button addExpenseButton = findViewById(R.id.addExpenseButton);
@@ -2545,6 +2561,276 @@ public class ExpensesActivity extends AppCompatActivity {
                 }));
 
         editDialog.show();
+    }
+
+    private static final int REQUEST_POST_NOTIFICATIONS = 9101;
+    private static final String REMINDERS_PREFS = "expense_reminders";
+    private static final String REMINDERS_KEY = "items";
+
+    private JSONArray readReminders() {
+        try {
+            return new JSONArray(getSharedPreferences(REMINDERS_PREFS, MODE_PRIVATE)
+                    .getString(REMINDERS_KEY, "[]"));
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
+    }
+
+    private void writeReminders(JSONArray reminders) {
+        getSharedPreferences(REMINDERS_PREFS, MODE_PRIVATE).edit()
+                .putString(REMINDERS_KEY, reminders.toString()).apply();
+    }
+
+    private void showRemindersDialog() {
+        JSONArray reminders = readReminders();
+        final AlertDialog[] remindersDialogRef = new AlertDialog[1];
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(8), dp(16), dp(8));
+        if (reminders.length() == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("Сохранённых напоминаний пока нет");
+            empty.setTextColor(colorSecondary);
+            empty.setPadding(0, dp(12), 0, dp(12));
+            list.addView(empty);
+        }
+        for (int i = 0; i < reminders.length(); i++) {
+            JSONObject item = reminders.optJSONObject(i);
+            if (item == null) continue;
+            final int reminderId = item.optInt("id", 0);
+            final long reminderTime = item.optLong("time", 0);
+            final String reminderMessage = item.optString("message", "");
+            final int repeatDays = item.optInt("repeatDays", 0);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.rgb(247, 249, 252));
+            bg.setCornerRadius(dp(12));
+            bg.setStroke(dp(1), Color.rgb(225, 231, 239));
+            row.setBackground(bg);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rowParams.bottomMargin = dp(8);
+            list.addView(row, rowParams);
+
+            TextView message = new TextView(this);
+            message.setText(reminderMessage);
+            message.setTextColor(colorText);
+            message.setTextSize(15);
+            message.setTypeface(null, Typeface.BOLD);
+            row.addView(message);
+
+            TextView details = new TextView(this);
+            String date = new SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
+                    .format(new Date(reminderTime));
+            details.setText(date + (repeatDays > 0 ? " · Каждые " + repeatDays + " дн." : " · Однократно"));
+            details.setTextColor(colorSecondary);
+            details.setTextSize(13);
+            LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            detailParams.topMargin = dp(4);
+            row.addView(details, detailParams);
+
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            actionsParams.topMargin = dp(4);
+            row.addView(actions, actionsParams);
+            Button edit = new Button(this);
+            edit.setText("Изменить");
+            edit.setAllCaps(false);
+            actions.addView(edit, new LinearLayout.LayoutParams(0, dp(42), 1));
+            Button delete = new Button(this);
+            delete.setText("Удалить");
+            delete.setAllCaps(false);
+            actions.addView(delete, new LinearLayout.LayoutParams(0, dp(42), 1));
+            edit.setOnClickListener(v -> showReminderEditor(reminderId, reminderTime,
+                    reminderMessage, repeatDays));
+            delete.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("Удалить напоминание?")
+                    .setMessage("Это действие нельзя отменить.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Удалить", (d, which) -> {
+                        cancelReminder(this, reminderId);
+                        ReminderReceiver.removeReminder(this, reminderId);
+                        // Закрываем предыдущий список и открываем только его обновлённую версию.
+                        if (remindersDialogRef[0] != null && remindersDialogRef[0].isShowing()) {
+                            remindersDialogRef[0].dismiss();
+                        }
+                        showRemindersDialog();
+                    }).show());
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Напоминания")
+                .setView(scroll)
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("+ Добавить", (d, which) -> showReminderEditor(0, 0, "", 0))
+                .create();
+        remindersDialogRef[0] = dialog;
+        dialog.show();
+    }
+
+    private void showAddReminderDialog() {
+        showReminderEditor(0, 0, "", 0);
+    }
+
+    private void showReminderEditor(int editingId, long existingTime,
+                                    String existingMessage, int existingRepeatDays) {
+        Calendar selected = Calendar.getInstance();
+        if (existingTime > 0) selected.setTimeInMillis(existingTime);
+        else selected.add(Calendar.HOUR_OF_DAY, 1);
+
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), dp(4));
+
+        TextView dateLabel = new TextView(this);
+        dateLabel.setText("Дата напоминания");
+        dateLabel.setTextColor(colorText);
+        dateLabel.setTextSize(14);
+        form.addView(dateLabel);
+        Button dateButton = new Button(this);
+        dateButton.setAllCaps(false);
+        form.addView(dateButton);
+
+        TextView timeLabel = new TextView(this);
+        timeLabel.setText("Время напоминания");
+        timeLabel.setTextColor(colorText);
+        timeLabel.setTextSize(14);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        labelParams.topMargin = dp(4);
+        form.addView(timeLabel, labelParams);
+        Button timeButton = new Button(this);
+        timeButton.setAllCaps(false);
+        form.addView(timeButton);
+
+        TextView repeatLabel = new TextView(this);
+        repeatLabel.setText("Повторять каждые N дней (0 — без повтора)");
+        repeatLabel.setTextColor(colorText);
+        repeatLabel.setTextSize(14);
+        LinearLayout.LayoutParams repeatLabelParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        repeatLabelParams.topMargin = dp(6);
+        form.addView(repeatLabel, repeatLabelParams);
+        EditText repeatInput = new EditText(this);
+        repeatInput.setSingleLine(true);
+        repeatInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        repeatInput.setHint(null);
+        repeatInput.setText(existingRepeatDays > 0 ? String.valueOf(existingRepeatDays) : "0");
+        LinearLayout.LayoutParams repeatInputParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        repeatInputParams.topMargin = 0;
+        form.addView(repeatInput, repeatInputParams);
+
+        EditText messageInput = new EditText(this);
+        messageInput.setHint("Текст уведомления");
+        messageInput.setText(existingMessage);
+        messageInput.setTextSize(15);
+        messageInput.setMinLines(2);
+        messageInput.setIncludeFontPadding(true);
+        messageInput.setPadding(messageInput.getPaddingLeft(), messageInput.getPaddingTop(),
+                messageInput.getPaddingRight(), dp(0));
+        messageInput.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+        messageInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        messageParams.topMargin = 0;
+        form.addView(messageInput, messageParams);
+
+        Runnable updateDate = () -> dateButton.setText(String.format(Locale.getDefault(),
+                "%02d.%02d.%04d", selected.get(Calendar.DAY_OF_MONTH),
+                selected.get(Calendar.MONTH) + 1, selected.get(Calendar.YEAR)));
+        Runnable updateTime = () -> timeButton.setText(String.format(Locale.getDefault(),
+                "%02d:%02d", selected.get(Calendar.HOUR_OF_DAY), selected.get(Calendar.MINUTE)));
+        updateDate.run(); updateTime.run();
+        dateButton.setOnClickListener(v -> new DatePickerDialog(this,
+                (view, year, month, day) -> {
+                    selected.set(Calendar.YEAR, year); selected.set(Calendar.MONTH, month);
+                    selected.set(Calendar.DAY_OF_MONTH, day); updateDate.run();
+                }, selected.get(Calendar.YEAR), selected.get(Calendar.MONTH),
+                selected.get(Calendar.DAY_OF_MONTH)).show());
+        timeButton.setOnClickListener(v -> new TimePickerDialog(this,
+                (view, hour, minute) -> {
+                    selected.set(Calendar.HOUR_OF_DAY, hour); selected.set(Calendar.MINUTE, minute);
+                    selected.set(Calendar.SECOND, 0); selected.set(Calendar.MILLISECOND, 0);
+                    updateTime.run();
+                }, selected.get(Calendar.HOUR_OF_DAY), selected.get(Calendar.MINUTE), true).show());
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(editingId == 0 ? "Добавить напоминание" : "Изменить напоминание")
+                .setView(form).setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String message = messageInput.getText().toString().trim();
+                    if (message.isEmpty()) { messageInput.setError("Введите текст уведомления"); return; }
+                    int repeatDays;
+                    try { repeatDays = Integer.parseInt(repeatInput.getText().toString().trim()); }
+                    catch (NumberFormatException e) { repeatDays = 0; }
+                    if (repeatDays < 0 || repeatDays > 3650) {
+                        repeatInput.setError("Введите число от 0 до 3650"); return;
+                    }
+                    long triggerAt = selected.getTimeInMillis();
+                    if (triggerAt <= System.currentTimeMillis()) {
+                        Toast.makeText(this, "Выберите дату и время в будущем", Toast.LENGTH_LONG).show(); return;
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= 33
+                            && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                        ActivityCompat.requestPermissions(this,
+                                new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_POST_NOTIFICATIONS);
+                    }
+                    int reminderId = editingId == 0
+                            ? (int) (System.currentTimeMillis() & 0x7fffffff) : editingId;
+                    if (editingId != 0) cancelReminder(this, editingId);
+                    saveReminder(reminderId, triggerAt, message, repeatDays);
+                    scheduleReminder(this, reminderId, triggerAt, message);
+                    Toast.makeText(this, "Напоминание сохранено", Toast.LENGTH_SHORT).show();
+                    dialog.dismiss();
+                    showRemindersDialog();
+                }));
+        dialog.show();
+    }
+
+    private void saveReminder(int id, long triggerAt, String message, int repeatDays) {
+        JSONArray old = readReminders();
+        JSONArray updated = new JSONArray();
+        for (int i = 0; i < old.length(); i++) {
+            JSONObject item = old.optJSONObject(i);
+            if (item != null && item.optInt("id", -1) != id) updated.put(item);
+        }
+        JSONObject item = new JSONObject();
+        try {
+            item.put("id", id); item.put("time", triggerAt);
+            item.put("message", message); item.put("repeatDays", repeatDays);
+            updated.put(item); writeReminders(updated);
+        } catch (JSONException ignored) { }
+    }
+
+    static void cancelReminder(Context context, int id) {
+        Intent intent = new Intent(context, ReminderReceiver.class);
+        PendingIntent pendingIntent = PendingIntent.getBroadcast(context, id, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager != null) alarmManager.cancel(pendingIntent);
+        pendingIntent.cancel();
+    }
+
+    static void scheduleReminder(Context context, int id, long triggerAt, String message) {
+        Intent intent = new Intent(context, ReminderReceiver.class);
+        intent.putExtra("reminder_id", id);
+        intent.putExtra("reminder_message", message);
+        PendingIntent pendingIntent = PendingIntent.getBroadcast(context, id, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager != null) alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
     }
 
     // Перевод dp в px
