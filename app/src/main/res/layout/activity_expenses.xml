@@ -88,6 +88,20 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
+    <Button
+        android:id="@+id/exportExcelButton"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:layout_marginTop="6dp"
+        android:text="Экспорт в Excel"
+        android:textAllCaps="false"
+        android:textSize="14sp"
+        android:textColor="#3765A5"
+        android:backgroundTint="#E5ECF6"
+        app:layout_constraintTop_toBottomOf="@id/hideAllExpensesButton"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
     <TextView
         android:id="@+id/expensesTitle"
         android:layout_width="0dp"
@@ -97,7 +111,7 @@
         android:textColor="#35465D"
         android:textSize="19sp"
         android:textStyle="bold"
-        app:layout_constraintTop_toBottomOf="@id/hideAllExpensesButton"
+        app:layout_constraintTop_toBottomOf="@id/exportExcelButton"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 

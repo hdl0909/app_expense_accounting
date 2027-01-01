@@ -67,6 +67,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
     private static final int REQUEST_ATTACHMENTS = 7401;
     private static final int REQUEST_SAVE_ATTACHMENT = 7402;
+    private static final int REQUEST_EXPORT_EXCEL = 7403;
     private int pendingAttachmentExpenseId = -1;
     private ExpenseAttachmentEntity pendingDownloadAttachment;
 
@@ -178,6 +179,22 @@ public class ExpensesActivity extends AppCompatActivity {
         Button manageConstantsButton = findViewById(R.id.manageConstantsButton);
         if (manageConstantsButton != null) {
             manageConstantsButton.setOnClickListener(v -> showConstantsDialog());
+        }
+
+        Button exportExcelButton = findViewById(R.id.exportExcelButton);
+        if (exportExcelButton != null) {
+            exportExcelButton.setOnClickListener(v -> {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+                String safeName = categoryName == null ? "Расходы" : categoryName.replaceAll("[\\/:*?\"<>|]", "_");
+                intent.putExtra(Intent.EXTRA_TITLE, safeName + ".xlsx");
+                try {
+                    startActivityForResult(intent, REQUEST_EXPORT_EXCEL);
+                } catch (Exception e) {
+                    Toast.makeText(this, "Не удалось открыть сохранение файла", Toast.LENGTH_LONG).show();
+                }
+            });
         }
 
         hideAllExpensesButton = findViewById(R.id.hideAllExpensesButton);
@@ -2042,6 +2059,31 @@ public class ExpensesActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_EXPORT_EXCEL) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            Uri exportUri = data.getData();
+            databaseExecutor.execute(() -> {
+                try {
+                    List<ExpenseEntity> exportExpenses = database.expenseDao().getByCategoryId(categoryId);
+                    List<ExpenseFieldDefinitionEntity> exportFields = database.expenseFieldDefinitionDao().getByCategoryId(categoryId);
+                    Map<Integer, Map<Integer, ExpenseFieldValueEntity>> exportValues = new HashMap<>();
+                    for (ExpenseEntity expense : exportExpenses) {
+                        Map<Integer, ExpenseFieldValueEntity> byField = new HashMap<>();
+                        for (ExpenseFieldValueEntity value : database.expenseFieldValueDao().getByExpenseId(expense.id)) {
+                            byField.put(value.fieldDefinitionId, value);
+                        }
+                        exportValues.put(expense.id, byField);
+                    }
+                    List<ConstantEntity> exportConstants = database.constantDao().getAll();
+                    ExcelExporter.write(this, exportUri, categoryName, exportExpenses, exportFields, exportValues, exportConstants);
+                    runOnUiThread(() -> Toast.makeText(this, "Экспорт в Excel завершён", Toast.LENGTH_LONG).show());
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, "Ошибка экспорта: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            });
+            return;
+        }
+
         if (requestCode == REQUEST_SAVE_ATTACHMENT) {
             ExpenseAttachmentEntity attachment = pendingDownloadAttachment;
             pendingDownloadAttachment = null;
