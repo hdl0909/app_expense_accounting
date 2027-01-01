@@ -26,6 +26,10 @@ import android.widget.ArrayAdapter;
 import android.widget.TextView;
 import android.widget.AdapterView;
 import android.widget.Toast;
+import android.widget.CheckBox;
+import android.content.SharedPreferences;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import androidx.activity.EdgeToEdge;
 import androidx.appcompat.app.AppCompatActivity;
@@ -42,6 +46,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -66,6 +72,8 @@ public class ExpensesActivity extends AppCompatActivity {
     private final Map<Integer, List<ExpenseAttachmentEntity>> attachmentsForDisplay = new HashMap<>();
     private final Map<Integer, Map<Integer, String>> rawFieldValues = new HashMap<>();
     private final Map<Integer, ExpenseFieldDefinitionEntity> filterFieldDefinitions = new HashMap<>();
+    // Поля, в которых хотя бы в одной карточке сохранена формула.
+    private final Set<Integer> formulaFieldIds = new HashSet<>();
     private String searchQuery = "";
     private static class FilterRule {
         int fieldId;
@@ -150,7 +158,7 @@ public class ExpensesActivity extends AppCompatActivity {
                 showExpenseDialog(null)
         );
 
-        // Кнопка управления общими константами во вкладке «Расходы».
+        // Управление общими параметрами во вкладке «Расходы».
         Button manageConstantsButton = findViewById(R.id.manageConstantsButton);
         if (manageConstantsButton != null) {
             manageConstantsButton.setOnClickListener(v -> showConstantsDialog());
@@ -183,6 +191,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
             Map<Integer, List<String>> display = new HashMap<>();
             Map<Integer, Map<Integer, String>> valuesByExpense = new HashMap<>();
+            Set<Integer> loadedFormulaFieldIds = new HashSet<>();
             Map<Integer, List<ExpenseAttachmentEntity>> loadedAttachments = new HashMap<>();
 
             for (ExpenseEntity expense : loaded) {
@@ -195,6 +204,7 @@ public class ExpensesActivity extends AppCompatActivity {
                             definitionMap.get(value.fieldDefinitionId);
                     String effectiveValue = value.value;
                     if (value.formulaExpression != null && !value.formulaExpression.trim().isEmpty()) {
+                        loadedFormulaFieldIds.add(value.fieldDefinitionId);
                         effectiveValue = value.getCalculatedValue();
                     } else if (effectiveValue == null || effectiveValue.trim().isEmpty()) {
                         effectiveValue = value.getCalculatedValue();
@@ -224,6 +234,8 @@ public class ExpensesActivity extends AppCompatActivity {
                 rawFieldValues.putAll(valuesByExpense);
                 filterFieldDefinitions.clear();
                 filterFieldDefinitions.putAll(definitionMap);
+                formulaFieldIds.clear();
+                formulaFieldIds.addAll(loadedFormulaFieldIds);
                 attachmentsForDisplay.clear();
                 attachmentsForDisplay.putAll(loadedAttachments);
                 updateExpensesList();
@@ -576,12 +588,12 @@ public class ExpensesActivity extends AppCompatActivity {
             block.addView(hintRow);
             hintButton.setOnClickListener(v -> new AlertDialog.Builder(this)
                     .setTitle("Ввод формул")
-                    .setMessage("Начните значение со знака =. Для подстановки поля или константы введите [ и выберите вариант из списка.\n\nПример: = [Количество] * [Тариф]\n\nПоддерживаются +, -, *, / и скобки.")
+                    .setMessage("Начните значение со знака =. Для подстановки поля или параметры введите [ и выберите вариант из списка.\n\nПример: = [Количество] * [Тариф]\n\nПоддерживаются +, -, *, / и скобки.")
                     .setPositiveButton("Понятно", null)
                     .show());
 
             TextView formulaMode = new TextView(this);
-            formulaMode.setText("РЕЖИМ ФОРМУЛЫ · введите [ для выбора поля или константы");
+            formulaMode.setText("РЕЖИМ ФОРМУЛЫ · введите [ для выбора поля или параметра");
             formulaMode.setTextColor(colorAccent);
             formulaMode.setTextSize(12);
             formulaMode.setVisibility(View.GONE);
@@ -1189,7 +1201,7 @@ public class ExpensesActivity extends AppCompatActivity {
     private boolean matchesRule(ExpenseEntity expense, FilterRule rule) {
         ExpenseFieldDefinitionEntity def=filterFieldDefinitions.get(rule.fieldId); if(def==null)return false;
         String value=effectiveFieldValue(expense,rule.fieldId); if(value==null)return false;
-        if("NUMBER".equals(def.fieldType)) try {
+        if(rule.condition != null && rule.condition.startsWith("number_")) try {
             double n=Double.parseDouble(value.replace(',','.'));
             if("number_between".equals(rule.condition)){ if(!rule.value1.isEmpty()&&n<Double.parseDouble(rule.value1.replace(',','.')))return false; if(!rule.value2.isEmpty()&&n>Double.parseDouble(rule.value2.replace(',','.')))return false; }
             else if("number_min".equals(rule.condition)&&!rule.value1.isEmpty()&&n<Double.parseDouble(rule.value1.replace(',','.')))return false;
@@ -1292,6 +1304,7 @@ public class ExpensesActivity extends AppCompatActivity {
         // ни свёрнутые блоки, ни другие элементы отдельных расходов.
         if (allExpensesHidden && !isEmpty) {
             emptyExpensesMessage.setVisibility(View.GONE);
+            renderSavedCharts();
             return;
         }
 
@@ -1488,8 +1501,477 @@ public class ExpensesActivity extends AppCompatActivity {
 
             expensesContainer.addView(card, cardParams);
         }
+        renderSavedCharts();
     }
 
+    private static class ChartConfig {
+        String id = java.util.UUID.randomUUID().toString();
+        String compareWithId = "";
+        String title;
+        String type;
+        int dimensionId;
+        int metricId;
+        int breakdownId;
+        String timeGrain;
+        final List<FilterRule> filters = new ArrayList<>();
+
+        ChartConfig(String title, String type, int dimensionId, int metricId,
+                    int breakdownId, String timeGrain) {
+            this.title = title;
+            this.type = type;
+            this.dimensionId = dimensionId;
+            this.metricId = metricId;
+            this.breakdownId = breakdownId;
+            this.timeGrain = timeGrain == null ? "" : timeGrain;
+        }
+    }
+
+    private SharedPreferences chartPreferences() {
+        return getSharedPreferences("expense_charts", MODE_PRIVATE);
+    }
+
+    private List<ChartConfig> readChartConfigs() {
+        List<ChartConfig> result = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(chartPreferences().getString("category_" + categoryId, "[]"));
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject o = array.getJSONObject(i);
+                ChartConfig config = new ChartConfig(
+                        o.optString("title", "График"), o.optString("type", "line"),
+                        o.optInt("dimension", -1), o.optInt("metric", -1),
+                        o.optInt("breakdown", -1), o.optString("timeGrain", "month"));
+                config.id = o.optString("id", config.id);
+                config.compareWithId = o.optString("compareWithId", "");
+                JSONArray filters = o.optJSONArray("filters");
+                if (filters != null) for (int j = 0; j < filters.length(); j++) {
+                    JSONObject f = filters.optJSONObject(j);
+                    if (f != null) config.filters.add(new FilterRule(f.optInt("field", -1),
+                            f.optString("condition", "contains"), f.optString("v1", ""), f.optString("v2", "")));
+                }
+                result.add(config);
+            }
+        } catch (Exception ignored) { }
+        return result;
+    }
+
+    private void saveChartConfigs(List<ChartConfig> configs) {
+        JSONArray array = new JSONArray();
+        try {
+            for (ChartConfig c : configs) {
+                JSONObject o = new JSONObject();
+                o.put("id", c.id); o.put("compareWithId", c.compareWithId);
+                o.put("title", c.title); o.put("type", c.type);
+                o.put("dimension", c.dimensionId); o.put("metric", c.metricId);
+                o.put("breakdown", c.breakdownId); o.put("timeGrain", c.timeGrain);
+                JSONArray filters = new JSONArray();
+                for (FilterRule f : c.filters) {
+                    JSONObject item = new JSONObject();
+                    item.put("field", f.fieldId); item.put("condition", f.condition);
+                    item.put("v1", f.value1); item.put("v2", f.value2); filters.put(item);
+                }
+                o.put("filters", filters); array.put(o);
+            }
+        } catch (Exception ignored) { }
+        chartPreferences().edit().putString("category_" + categoryId, array.toString()).apply();
+    }
+
+    private void renderSavedCharts() {
+        Button addChart = new Button(this);
+        addChart.setText("+ Создать график"); addChart.setAllCaps(false);
+        addChart.setTextColor(Color.WHITE);
+        addChart.setBackgroundTintList(android.content.res.ColorStateList.valueOf(colorAccent));
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(-1, dp(48));
+        addParams.topMargin = dp(16); addParams.bottomMargin = dp(12);
+        expensesContainer.addView(addChart, addParams);
+        addChart.setOnClickListener(v -> showChartEditor(null, -1));
+
+        List<ChartConfig> configs = readChartConfigs();
+        for (int i = 0; i < configs.size(); i++) {
+            final int index = i; ChartConfig config = configs.get(i);
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL); card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            GradientDrawable bg = new GradientDrawable(); bg.setColor(Color.WHITE);
+            bg.setCornerRadius(dp(14)); bg.setStroke(dp(1), 0xFFE2E7EF); card.setBackground(bg);
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
+            cp.bottomMargin = dp(12); expensesContainer.addView(card, cp);
+
+            TextView title = new TextView(this); title.setText(config.title);
+            title.setTextColor(colorText); title.setTextSize(16); title.setTypeface(null, Typeface.BOLD); card.addView(title);
+            ExpenseFieldDefinitionEntity dimension = filterFieldDefinitions.get(config.dimensionId);
+            ExpenseFieldDefinitionEntity metric = filterFieldDefinitions.get(config.metricId);
+            ExpenseFieldDefinitionEntity breakdown = filterFieldDefinitions.get(config.breakdownId);
+            String grain = dimension != null && "DATE".equals(dimension.fieldType) ? " · " + chartGrainLabel(config.timeGrain) : "";
+            // Resolve the compared chart before using it in the subtitle and action listeners.
+            ChartConfig comparedConfig = findChartById(configs, config.compareWithId);
+            TextView subtitle = new TextView(this);
+            subtitle.setText("Измерение: " + (dimension == null ? "не найдено" : dimension.name) + grain
+                    + "\nМетрика: " + (metric == null ? "не найдена" : metric.name)
+                    + "\nРазбивка: " + (config.breakdownId < 0 ? "нет" : (breakdown == null ? "не найдена" : breakdown.name))
+                    + (config.filters.isEmpty() ? "" : "\nФильтры графика: " + config.filters.size())
+                    + (comparedConfig == null ? "" : "\nСравнение: " + comparedConfig.title));
+            subtitle.setTextColor(colorSecondary); subtitle.setTextSize(12); card.addView(subtitle);
+
+            ChartData data = comparedConfig == null ? buildChartData(config)
+                    : buildCombinedChartData(config, comparedConfig);
+            ExpenseChartView chart = new ExpenseChartView(this);
+            chart.setData(data.labels, data.seriesNames, data.seriesValues, "bar".equals(config.type));
+            card.addView(chart, new LinearLayout.LayoutParams(-1, dp(260)));
+            if (data.labels.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("Нет данных для построения графика. Проверьте заполнение измерения и метрики, а также фильтры.");
+                empty.setTextColor(colorSecondary); empty.setTextSize(12); card.addView(empty);
+            }
+            LinearLayout actions = new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL); card.addView(actions);
+            Button edit = new Button(this); edit.setText("Изменить"); edit.setAllCaps(false);
+            actions.addView(edit, new LinearLayout.LayoutParams(0, dp(42), 1));
+            Button compare = new Button(this); compare.setText(comparedConfig == null ? "Сравнить" : "Убрать сравнение"); compare.setAllCaps(false);
+            actions.addView(compare, new LinearLayout.LayoutParams(0, dp(42), 1));
+            Button delete = new Button(this); delete.setText("Удалить"); delete.setAllCaps(false);
+            actions.addView(delete, new LinearLayout.LayoutParams(0, dp(42), 1));
+            edit.setOnClickListener(v -> showChartEditor(config, index));
+            compare.setOnClickListener(v -> {
+                if (comparedConfig != null) {
+                    List<ChartConfig> all = readChartConfigs();
+                    ChartConfig current = findChartById(all, config.id);
+                    if (current != null) current.compareWithId = "";
+                    saveChartConfigs(all); updateExpensesList();
+                } else showChartComparisonPicker(config);
+            });
+            delete.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Удалить график?")
+                    .setMessage("Настройки этого графика будут удалены. Сравнения с ним также будут отключены.").setNegativeButton("Отмена", null)
+                    .setPositiveButton("Удалить", (d, w) -> {
+                        List<ChartConfig> all = readChartConfigs();
+                        String removedId = config.id;
+                        for (ChartConfig item : all) if (removedId.equals(item.compareWithId)) item.compareWithId = "";
+                        for (int removeIndex = all.size() - 1; removeIndex >= 0; removeIndex--) {
+                            if (removedId.equals(all.get(removeIndex).id)) {
+                                all.remove(removeIndex);
+                            }
+                        }
+                        saveChartConfigs(all); updateExpensesList();
+                    }).show());
+        }
+    }
+
+    private static class ChartData {
+        final List<String> labels = new ArrayList<>();
+        final List<String> seriesNames = new ArrayList<>();
+        final List<List<Double>> seriesValues = new ArrayList<>();
+    }
+
+    private ChartConfig findChartById(List<ChartConfig> configs, String id) {
+        if (id == null || id.isEmpty()) return null;
+        for (ChartConfig config : configs) if (id.equals(config.id)) return config;
+        return null;
+    }
+
+    private boolean areChartsComparable(ChartConfig first, ChartConfig second) {
+        return first != null && second != null
+                && first.metricId == second.metricId
+                && first.dimensionId == second.dimensionId
+                && first.breakdownId == second.breakdownId
+                && first.timeGrain.equals(second.timeGrain)
+                && first.type.equals(second.type);
+    }
+
+    private void showChartComparisonPicker(ChartConfig current) {
+        List<ChartConfig> configs = readChartConfigs();
+        List<ChartConfig> compatible = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (ChartConfig candidate : configs) {
+            if (!candidate.id.equals(current.id) && areChartsComparable(current, candidate)) {
+                compatible.add(candidate);
+                names.add(candidate.title);
+            }
+        }
+        if (compatible.isEmpty()) {
+            new AlertDialog.Builder(this).setTitle("Нет подходящих графиков")
+                    .setMessage("Для сравнения нужен другой график с тем же измерением, метрикой, разбивкой и типом диаграммы. Разные метрики сравнивать нельзя.")
+                    .setPositiveButton("Понятно", null).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Сравнить с графиком")
+                .setItems(names.toArray(new String[0]), (dialog, which) -> {
+                    List<ChartConfig> all = readChartConfigs();
+                    ChartConfig fresh = findChartById(all, current.id);
+                    if (fresh != null) fresh.compareWithId = compatible.get(which).id;
+                    saveChartConfigs(all); updateExpensesList();
+                }).setNegativeButton("Отмена", null).show();
+    }
+
+    private String comparisonLabelKey(String label, ChartConfig config) {
+        ExpenseFieldDefinitionEntity dimension = filterFieldDefinitions.get(config.dimensionId);
+        if (dimension != null && "DATE".equals(dimension.fieldType) && "month".equals(config.timeGrain)) {
+            // Месяцы разных лет сопоставляются по номеру месяца.
+            if (label != null && label.matches("\\d{2}\\.\\d{4}")) return label.substring(0, 2);
+        }
+        return label == null ? "" : label;
+    }
+
+    private String comparisonDisplayLabel(String key, ChartConfig config, String fallback) {
+        ExpenseFieldDefinitionEntity dimension = filterFieldDefinitions.get(config.dimensionId);
+        if (dimension != null && "DATE".equals(dimension.fieldType) && "month".equals(config.timeGrain)
+                && key.matches("\\d{2}")) {
+            String[] months = {"Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"};
+            int month = Integer.parseInt(key);
+            if (month >= 1 && month <= 12) return months[month - 1];
+        }
+        return fallback;
+    }
+
+    private ChartData buildCombinedChartData(ChartConfig current, ChartConfig compared) {
+        ChartData first = buildChartData(current);
+        ChartData second = buildChartData(compared);
+        ChartData combined = new ChartData();
+        if (first.labels.isEmpty() && second.labels.isEmpty()) return combined;
+
+        java.util.LinkedHashMap<String, String> displayLabels = new java.util.LinkedHashMap<>();
+        Map<String, Integer> firstIndex = new HashMap<>();
+        Map<String, Integer> secondIndex = new HashMap<>();
+        for (int i = 0; i < first.labels.size(); i++) {
+            String key = comparisonLabelKey(first.labels.get(i), current);
+            firstIndex.put(key, i); displayLabels.put(key, comparisonDisplayLabel(key, current, first.labels.get(i)));
+        }
+        for (int i = 0; i < second.labels.size(); i++) {
+            String key = comparisonLabelKey(second.labels.get(i), compared);
+            secondIndex.put(key, i); displayLabels.putIfAbsent(key, comparisonDisplayLabel(key, current, second.labels.get(i)));
+        }
+        combined.labels.addAll(displayLabels.values());
+
+        appendComparisonSeries(combined, first, firstIndex, current.title);
+        appendComparisonSeries(combined, second, secondIndex, compared.title);
+        return combined;
+    }
+
+    private void appendComparisonSeries(ChartData target, ChartData source,
+                                        Map<String, Integer> sourceIndex, String chartTitle) {
+        for (int s = 0; s < source.seriesNames.size(); s++) {
+            String sourceName = source.seriesNames.get(s);
+            String seriesName = "Все значения".equals(sourceName) ? chartTitle : chartTitle + " · " + sourceName;
+            target.seriesNames.add(seriesName);
+            List<Double> aligned = new ArrayList<>();
+            for (String label : target.labels) {
+                String key = label;
+                // Для календарных месяцев target.labels содержит короткое имя месяца.
+                String[] months = {"Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"};
+                for (int m = 0; m < months.length; m++) if (months[m].equals(label)) key = String.format(Locale.ROOT, "%02d", m + 1);
+                Integer sourcePos = sourceIndex.get(key);
+                List<Double> values = source.seriesValues.get(s);
+                aligned.add(sourcePos != null && sourcePos < values.size() ? values.get(sourcePos) : null);
+            }
+            target.seriesValues.add(aligned);
+        }
+    }
+
+    private String chartGrainLabel(String grain) {
+        if ("day".equals(grain)) return "по дням";
+        if ("year".equals(grain)) return "по годам";
+        return "по месяцам";
+    }
+
+    private boolean passesChartFilters(ExpenseEntity expense, ChartConfig config) {
+        // Общие фильтры экрана расходов действуют и на графики.
+        for (FilterRule rule : config.filters) if (!matchesRule(expense, rule)) return false;
+        return true;
+    }
+
+    private ChartData buildChartData(ChartConfig config) {
+        ChartData result = new ChartData();
+        ExpenseFieldDefinitionEntity dimension = filterFieldDefinitions.get(config.dimensionId);
+        boolean dateDimension = dimension != null && "DATE".equals(dimension.fieldType);
+        Map<String, Map<String, Double>> grouped = new java.util.TreeMap<>((a, b) -> {
+            if (dateDimension) return a.compareTo(b);
+            if (dimension != null && "NUMBER".equals(dimension.fieldType)) {
+                try { return Double.compare(Double.parseDouble(a), Double.parseDouble(b)); } catch (Exception ignored) { }
+            }
+            return a.compareToIgnoreCase(b);
+        });
+        java.util.TreeSet<String> seriesKeys = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+
+        // getFilteredAndSortedExpenses применяет глобальный поиск и все обычные фильтры.
+        for (ExpenseEntity expense : getFilteredAndSortedExpenses()) {
+            if (!passesChartFilters(expense, config)) continue;
+            String dimensionValue = effectiveFieldValue(expense, config.dimensionId);
+            String metricValue = effectiveFieldValue(expense, config.metricId);
+            if (dimensionValue == null || dimensionValue.trim().isEmpty() || metricValue == null || metricValue.trim().isEmpty()) continue;
+            String key = dimensionValue.trim();
+            if (dateDimension) {
+                try {
+                    Calendar c = Calendar.getInstance(); c.setTimeInMillis(parseDate(key));
+                    int y = c.get(Calendar.YEAR), m = c.get(Calendar.MONTH) + 1, d = c.get(Calendar.DAY_OF_MONTH);
+                    if ("day".equals(config.timeGrain)) key = String.format(Locale.ROOT, "%04d-%02d-%02d", y, m, d);
+                    else if ("year".equals(config.timeGrain)) key = String.format(Locale.ROOT, "%04d", y);
+                    else key = String.format(Locale.ROOT, "%04d-%02d", y, m);
+                } catch (Exception ignored) { continue; }
+            }
+            double number;
+            try { number = Double.parseDouble(metricValue.trim().replace(',', '.')); } catch (Exception ignored) { continue; }
+            String series = "Все значения";
+            if (config.breakdownId >= 0) {
+                series = effectiveFieldValue(expense, config.breakdownId);
+                if (series == null || series.trim().isEmpty()) series = "Не указано";
+                else series = series.trim();
+            }
+            seriesKeys.add(series);
+            Map<String, Double> bySeries = grouped.get(key);
+            if (bySeries == null) { bySeries = new HashMap<>(); grouped.put(key, bySeries); }
+            Double old = bySeries.get(series);
+            bySeries.put(series, (old == null ? 0.0 : old) + number);
+        }
+        if (grouped.isEmpty()) return result;
+        result.seriesNames.addAll(seriesKeys);
+        for (String series : result.seriesNames) result.seriesValues.add(new ArrayList<>());
+        for (Map.Entry<String, Map<String, Double>> entry : grouped.entrySet()) {
+            String label = entry.getKey();
+            if (dateDimension) {
+                if ("day".equals(config.timeGrain)) label = label.substring(8, 10) + "." + label.substring(5, 7) + "." + label.substring(0, 4);
+                else if ("month".equals(config.timeGrain)) label = label.substring(5, 7) + "." + label.substring(0, 4);
+            }
+            result.labels.add(label);
+            for (int i = 0; i < result.seriesNames.size(); i++) {
+                Double value = entry.getValue().get(result.seriesNames.get(i));
+                result.seriesValues.get(i).add(value);
+            }
+        }
+        return result;
+    }
+
+    private void showChartFilterDialog(List<FilterRule> target, int editIndex, Runnable onChanged) {
+        List<ExpenseFieldDefinitionEntity> defs = new ArrayList<>(filterFieldDefinitions.values());
+        java.util.Collections.sort(defs, (a, b) -> Integer.compare(a.sortOrder, b.sortOrder));
+        if (defs.isEmpty()) { Toast.makeText(this, "Нет пользовательских полей для фильтрации", Toast.LENGTH_SHORT).show(); return; }
+        FilterRule old = editIndex >= 0 ? target.get(editIndex) : null;
+        LinearLayout box = new LinearLayout(this); box.setPadding(dp(18), dp(8), dp(18), dp(4)); box.setOrientation(LinearLayout.VERTICAL);
+        List<String> names = new ArrayList<>(); for (ExpenseFieldDefinitionEntity d : defs) names.add(d.name + " · " + d.fieldType);
+        Spinner field = new Spinner(this); field.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names)); box.addView(field);
+        Spinner condition = new Spinner(this); box.addView(condition);
+        EditText first = new EditText(this), second = new EditText(this); first.setSingleLine(true); second.setSingleLine(true);
+        Button date1 = new Button(this), date2 = new Button(this); date1.setText("Дата начала"); date2.setText("Дата окончания");
+        box.addView(first); box.addView(second); box.addView(date1); box.addView(date2);
+        if (old != null) { int pos = 0; for (int i=0;i<defs.size();i++) if(defs.get(i).id==old.fieldId)pos=i; field.setSelection(pos); }
+        final int[] previousSelectedField = {old == null ? -1 : old.fieldId};
+        Runnable refresh = () -> {
+            ExpenseFieldDefinitionEntity def = defs.get(field.getSelectedItemPosition());
+            if (previousSelectedField[0] != -1 && previousSelectedField[0] != def.id) {
+                first.setText(""); second.setText(""); date1.setTag(null); date2.setTag(null);
+                date1.setText("Дата начала"); date2.setText("Дата окончания");
+            }
+            boolean date = "DATE".equals(def.fieldType);
+            boolean numeric = "NUMBER".equals(def.fieldType) || formulaFieldIds.contains(def.id);
+            List<String> options = date ? java.util.Arrays.asList("За период", "Текущий месяц", "Текущий год", "Последние 7 дней")
+                    : numeric ? java.util.Arrays.asList("Между значениями", "Не меньше", "Не больше")
+                    : java.util.Arrays.asList("Содержит", "Точное совпадение");
+            condition.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, options));
+            int selected = 0;
+            if (old != null && old.fieldId == def.id) {
+                if ("this_month".equals(old.condition)) selected=1; else if("this_year".equals(old.condition))selected=2;
+                else if("last_7_days".equals(old.condition))selected=3; else if("number_min".equals(old.condition))selected=1;
+                else if("number_max".equals(old.condition))selected=2; else if("exact".equals(old.condition))selected=1;
+                first.setText(old.value1); second.setText(old.value2);
+                if(date){ date1.setTag(old.value1); date2.setTag(old.value2); date1.setText(old.value1.isEmpty()?"Дата начала":"Дата начала: "+old.value1); date2.setText(old.value2.isEmpty()?"Дата окончания":"Дата окончания: "+old.value2); }
+            }
+            updateFilterInputsVisibility(date ? "DATE" : numeric ? "NUMBER" : "TEXT", selected, first, second, date1, date2);
+            previousSelectedField[0] = def.id;
+        };
+        field.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){ public void onItemSelected(AdapterView<?> p,View v,int pos,long id){ refresh.run(); } public void onNothingSelected(AdapterView<?> p){} });
+        condition.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){ public void onItemSelected(AdapterView<?> p,View v,int pos,long id){ ExpenseFieldDefinitionEntity def=defs.get(field.getSelectedItemPosition()); String t="DATE".equals(def.fieldType)?"DATE":("NUMBER".equals(def.fieldType)||formulaFieldIds.contains(def.id))?"NUMBER":"TEXT"; updateFilterInputsVisibility(t,pos,first,second,date1,date2); } public void onNothingSelected(AdapterView<?> p){} });
+        refresh.run(); date1.setOnClickListener(v -> pickDate(date1,"Дата начала")); date2.setOnClickListener(v -> pickDate(date2,"Дата окончания"));
+        new AlertDialog.Builder(this).setTitle(old==null?"Фильтр графика":"Изменить фильтр графика").setView(box)
+                .setNegativeButton("Отмена",null).setPositiveButton("Применить",(d,w)->{
+                    ExpenseFieldDefinitionEntity def=defs.get(field.getSelectedItemPosition()); boolean date="DATE".equals(def.fieldType);
+                    boolean numeric="NUMBER".equals(def.fieldType)||formulaFieldIds.contains(def.id); int c=condition.getSelectedItemPosition();
+                    String cond=date?new String[]{"date_range","this_month","this_year","last_7_days"}[Math.min(c,3)]
+                            :numeric?new String[]{"number_between","number_min","number_max"}[Math.min(c,2)]:(c==1?"exact":"contains");
+                    String v1=date?(String)date1.getTag():first.getText().toString().trim(); String v2=date?(String)date2.getTag():second.getText().toString().trim();
+                    FilterRule rule=new FilterRule(def.id,cond,v1==null?"":v1,v2==null?"":v2);
+                    if(editIndex>=0)target.set(editIndex,rule);else target.add(rule); onChanged.run();
+                }).show();
+    }
+
+    private boolean isNumericMetricField(int fieldId, ExpenseFieldDefinitionEntity definition) {
+        if ("NUMBER".equals(definition.fieldType)) return true;
+        if (!formulaFieldIds.contains(fieldId)) return false;
+        for (Map<Integer, String> values : rawFieldValues.values()) {
+            String value = values.get(fieldId);
+            if (value == null || value.trim().isEmpty()) continue;
+            try { Double.parseDouble(value.trim().replace(',', '.')); return true; }
+            catch (Exception ignored) { }
+        }
+        return false;
+    }
+
+    private void showChartEditor(ChartConfig existing, int editIndex) {
+        LinearLayout root = new LinearLayout(this); root.setPadding(dp(20), dp(8), dp(20), dp(4)); root.setOrientation(LinearLayout.VERTICAL);
+        EditText titleInput = new EditText(this); titleInput.setSingleLine(true); titleInput.setHint("Название графика");
+        titleInput.setText(existing == null ? "Расходы" : existing.title); root.addView(titleInput);
+        TextView typeLabel = new TextView(this); typeLabel.setText("Тип графика"); root.addView(typeLabel);
+        Spinner typeSpinner = new Spinner(this); typeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Линейный график", "Столбчатая диаграмма"}));
+        typeSpinner.setSelection(existing != null && "bar".equals(existing.type) ? 1 : 0); root.addView(typeSpinner);
+
+        TextView dimLabel = new TextView(this); dimLabel.setText("Измерение (ось X)"); root.addView(dimLabel);
+        List<String> dimNames = new ArrayList<>(); List<Integer> dimIds = new ArrayList<>();
+        List<ExpenseFieldDefinitionEntity> definitions = new ArrayList<>(filterFieldDefinitions.values());
+        java.util.Collections.sort(definitions,(a,b)->Integer.compare(a.sortOrder,b.sortOrder));
+        for (ExpenseFieldDefinitionEntity def : definitions) if(def.isActive){dimNames.add(def.name);dimIds.add(def.id);}
+        Spinner dimSpinner = new Spinner(this); dimSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, dimNames)); root.addView(dimSpinner);
+        TextView grainLabel = new TextView(this); grainLabel.setText("Группировка даты"); root.addView(grainLabel);
+        Spinner grainSpinner = new Spinner(this); grainSpinner.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"По дням","По месяцам","По годам"})); root.addView(grainSpinner);
+        Runnable updateGrain = () -> { int pos=dimSpinner.getSelectedItemPosition(); boolean date=pos>=0&&pos<dimIds.size()&&"DATE".equals(filterFieldDefinitions.get(dimIds.get(pos)).fieldType); grainLabel.setVisibility(date?View.VISIBLE:View.GONE);grainSpinner.setVisibility(date?View.VISIBLE:View.GONE); };
+        dimSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){public void onItemSelected(AdapterView<?>p,View v,int pos,long id){updateGrain.run();}public void onNothingSelected(AdapterView<?>p){updateGrain.run();}});
+
+        TextView metricLabel = new TextView(this); metricLabel.setText("Метрика (ось Y)"); root.addView(metricLabel);
+        List<String> metricNames=new ArrayList<>();List<Integer> metricIds=new ArrayList<>();
+        for(ExpenseFieldDefinitionEntity def:definitions) if(def.isActive&&isNumericMetricField(def.id, def)){metricNames.add(def.name);metricIds.add(def.id);}
+        Spinner metricSpinner=new Spinner(this);metricSpinner.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,metricNames));root.addView(metricSpinner);
+
+        TextView breakdownLabel=new TextView(this);breakdownLabel.setText("Разбивка (необязательно)");root.addView(breakdownLabel);
+        List<String> breakdownNames=new ArrayList<>();List<Integer> breakdownIds=new ArrayList<>();breakdownNames.add("Без разбивки");breakdownIds.add(-1);
+        for(ExpenseFieldDefinitionEntity def:definitions)if(def.isActive){breakdownNames.add(def.name);breakdownIds.add(def.id);}
+        Spinner breakdownSpinner=new Spinner(this);breakdownSpinner.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,breakdownNames));root.addView(breakdownSpinner);
+
+        TextView filtersTitle=new TextView(this);filtersTitle.setText("Фильтры графика");filtersTitle.setTypeface(null,Typeface.BOLD);filtersTitle.setPadding(0,dp(10),0,dp(4));root.addView(filtersTitle);
+        LinearLayout filterRows=new LinearLayout(this);filterRows.setOrientation(LinearLayout.VERTICAL);root.addView(filterRows);
+        List<FilterRule> chartFilters=new ArrayList<>();if(existing!=null)for(FilterRule f:existing.filters)chartFilters.add(new FilterRule(f.fieldId,f.condition,f.value1,f.value2));
+        Runnable refreshFilters=()->{
+            filterRows.removeAllViews();
+            for(int i=0;i<chartFilters.size();i++){final int idx=i;FilterRule f=chartFilters.get(i);ExpenseFieldDefinitionEntity def=filterFieldDefinitions.get(f.fieldId);
+                LinearLayout filterRow=new LinearLayout(this);filterRow.setOrientation(LinearLayout.HORIZONTAL);filterRows.addView(filterRow);
+                TextView summary=new TextView(this);summary.setText((def==null?"Поле удалено":def.name)+" · "+conditionLabel(f));summary.setTextColor(colorText);summary.setTextSize(13);summary.setGravity(android.view.Gravity.CENTER_VERTICAL);summary.setPadding(dp(4),0,dp(4),0);
+                filterRow.addView(summary,new LinearLayout.LayoutParams(0,dp(44),1));
+                Button editRule=new Button(this);editRule.setAllCaps(false);editRule.setText("Изменить");filterRow.addView(editRule);
+                Button deleteRule=new Button(this);deleteRule.setAllCaps(false);deleteRule.setText("Удалить");filterRow.addView(deleteRule);
+                editRule.setOnClickListener(v->showChartFilterDialog(chartFilters,idx,refreshFiltersHolder[0]));
+                deleteRule.setOnClickListener(v->{chartFilters.remove(idx);refreshFiltersHolder[0].run();});
+            }
+        };
+        refreshFiltersHolder[0]=refreshFilters;
+        Button addFilter=new Button(this);addFilter.setText("+ Добавить фильтр");addFilter.setAllCaps(false);root.addView(addFilter);
+        addFilter.setOnClickListener(v->showChartFilterDialog(chartFilters,-1,refreshFilters));
+        refreshFilters.run();
+
+        if(existing!=null){int p=dimIds.indexOf(existing.dimensionId);if(p>=0)dimSpinner.setSelection(p);p=metricIds.indexOf(existing.metricId);if(p>=0)metricSpinner.setSelection(p);p=breakdownIds.indexOf(existing.breakdownId);if(p>=0)breakdownSpinner.setSelection(p);grainSpinner.setSelection("day".equals(existing.timeGrain)?0:("year".equals(existing.timeGrain)?2:1));}
+        updateGrain.run();
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(existing==null?"Создать график":"Настроить график").setView(root)
+                .setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null).create();
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(dimIds.isEmpty()){Toast.makeText(this,"Нет доступных полей для измерения",Toast.LENGTH_LONG).show();return;}
+            if(metricIds.isEmpty()){Toast.makeText(this,"Нет числовых полей или полей с числовыми формулами",Toast.LENGTH_LONG).show();return;}
+            if(dimSpinner.getSelectedItemPosition()<0||metricSpinner.getSelectedItemPosition()<0)return;
+            int dimensionId=dimIds.get(dimSpinner.getSelectedItemPosition());ExpenseFieldDefinitionEntity selected=filterFieldDefinitions.get(dimensionId);
+            String grain=selected!=null&&"DATE".equals(selected.fieldType)?(grainSpinner.getSelectedItemPosition()==0?"day":grainSpinner.getSelectedItemPosition()==2?"year":"month"):"";
+            ChartConfig cfg=new ChartConfig(titleInput.getText().toString().trim().isEmpty()?"График":titleInput.getText().toString().trim(),
+                    typeSpinner.getSelectedItemPosition()==1?"bar":"line",dimensionId,metricIds.get(metricSpinner.getSelectedItemPosition()),
+                    breakdownIds.get(breakdownSpinner.getSelectedItemPosition()),grain);
+            for(FilterRule f:chartFilters)cfg.filters.add(new FilterRule(f.fieldId,f.condition,f.value1,f.value2));
+            List<ChartConfig> all=readChartConfigs();if(editIndex>=0&&editIndex<all.size())all.set(editIndex,cfg);else all.add(cfg);
+            saveChartConfigs(all);dialog.dismiss();updateExpensesList();
+        }));
+        dialog.show();
+    }
+
+    // Holder нужен для обновления списка фильтров из вложенного диалога.
+    private final Runnable[] refreshFiltersHolder = new Runnable[1];
 
     // Открытие системного выбора файлов для конкретного расхода.
     private void chooseAttachments(int expenseId) {
@@ -1809,7 +2291,7 @@ public class ExpensesActivity extends AppCompatActivity {
         content.setPadding(dp(16), dp(8), dp(16), dp(8));
 
         Button addButton = new Button(this);
-        addButton.setText("+ Добавить константу");
+        addButton.setText("+ Добавить параметр");
         addButton.setAllCaps(false);
         addButton.setTextColor(colorAccent);
         content.addView(addButton);
@@ -1822,14 +2304,14 @@ public class ExpensesActivity extends AppCompatActivity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(350)));
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Константы")
+                .setTitle("Параметры")
                 .setView(content)
                 .setNegativeButton("Закрыть", null)
                 .create();
 
         if (constants == null || constants.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("Констант пока нет");
+            empty.setText("Параметров пока нет");
             empty.setTextColor(colorSecondary);
             empty.setTextSize(14);
             empty.setGravity(android.view.Gravity.CENTER);
@@ -1914,8 +2396,8 @@ public class ExpensesActivity extends AppCompatActivity {
         });
 
         deleteButton.setOnClickListener(v -> new AlertDialog.Builder(this)
-                .setTitle("Удалить константу?")
-                .setMessage("Константа будет удалена из общего списка.")
+                .setTitle("Удалить параметр?")
+                .setMessage("Параметр будет удалён из общего списка.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить", (d, which) ->
                         databaseExecutor.execute(() -> {
@@ -1969,7 +2451,7 @@ public class ExpensesActivity extends AppCompatActivity {
         }
 
         AlertDialog editDialog = new AlertDialog.Builder(this)
-                .setTitle(existing == null ? "Новая константа" : "Изменить константу")
+                .setTitle(existing == null ? "Новый параметр" : "Изменить параметр")
                 .setView(form)
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Сохранить", null)
@@ -2011,7 +2493,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
                         if (duplicateExists) {
                             runOnUiThread(() -> nameInput.setError(
-                                    "Константа с таким названием уже существует"));
+                                    "Параметр с таким названием уже существует"));
                             return;
                         }
 

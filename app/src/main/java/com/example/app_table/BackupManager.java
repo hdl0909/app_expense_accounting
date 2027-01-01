@@ -1,6 +1,7 @@
 package com.example.app_table;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 
 import org.json.JSONArray;
@@ -28,7 +29,7 @@ import android.util.Base64;
  */
 public final class BackupManager {
 
-    private static final int BACKUP_VERSION = 3;
+    private static final int BACKUP_VERSION = 4;
     private static final int MIN_SUPPORTED_VERSION = 1;
 
     private BackupManager() {
@@ -63,6 +64,17 @@ public final class BackupManager {
                         database.constantDao().getAll()));
                 backup.put("attachments", attachmentsToJson(context,
                         database.expenseAttachmentDao().getAll()));
+
+                // Сохранённые графики хранятся в SharedPreferences отдельно от Room.
+                JSONObject charts = new JSONObject();
+                SharedPreferences chartPreferences = context.getSharedPreferences(
+                        "expense_charts", Context.MODE_PRIVATE);
+                for (java.util.Map.Entry<String, ?> entry : chartPreferences.getAll().entrySet()) {
+                    if (entry.getValue() instanceof String) {
+                        charts.put(entry.getKey(), (String) entry.getValue());
+                    }
+                }
+                backup.put("charts", charts);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -137,6 +149,25 @@ public final class BackupManager {
         });
 
         restoreAttachments(context, database, attachmentJson);
+
+        // Восстанавливаем сохранённые графики и их настройки для всех категорий.
+        if (version >= 4 && backup.has("charts")) {
+            JSONObject charts = backup.getJSONObject("charts");
+            SharedPreferences chartPreferences = context.getSharedPreferences(
+                    "expense_charts", Context.MODE_PRIVATE);
+            SharedPreferences.Editor editor = chartPreferences.edit().clear();
+            java.util.Iterator<String> keys = charts.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                editor.putString(key, charts.optString(key, "[]"));
+            }
+            editor.apply();
+        } else {
+            // В старой копии графиков нет — очищаем их, чтобы не оставить настройки
+            // от ранее установленной базы с другими идентификаторами категорий.
+            context.getSharedPreferences("expense_charts", Context.MODE_PRIVATE)
+                    .edit().clear().apply();
+        }
 
         // Пересчитываем формулы только после восстановления всех полей и констант.
         FormulaRecalculator.recalculateAll(database);

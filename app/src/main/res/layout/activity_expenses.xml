@@ -51,7 +51,7 @@
         android:layout_width="match_parent"
         android:layout_height="46dp"
         android:layout_marginTop="8dp"
-        android:text="Константы"
+        android:text="Параметры"
         android:textAllCaps="false"
         android:textSize="14sp"
         android:textColor="#3765A5"
