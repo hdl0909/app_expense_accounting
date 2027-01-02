@@ -16,6 +16,10 @@ import android.content.Context;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.pdf.PdfRenderer;
+import android.os.ParcelFileDescriptor;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -24,12 +28,15 @@ import android.os.Looper;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.view.DragEvent;
+import android.view.Gravity;
 import android.text.InputType;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -1533,9 +1540,20 @@ public class ExpensesActivity extends AppCompatActivity {
         reset.setOnClickListener(v -> { searchQuery = ""; filterRules.clear(); sortMode = ""; updateExpensesList(); });
         panel.addView(actions);
         TextView status = new TextView(this); status.setTextSize(11); status.setTextColor(colorSecondary);
-        if (!filterRules.isEmpty() || !searchQuery.trim().isEmpty()) {
-            status.setText("Найдено расходов: " + getFilteredAndSortedExpenses().size());
+        boolean customSortApplied = sortMode != null && (sortMode.contains("field_asc:") || sortMode.contains("field_desc:"));
+        if (!filterRules.isEmpty() || !searchQuery.trim().isEmpty() || customSortApplied) {
+            String statusText = "Найдено расходов: " + getFilteredAndSortedExpenses().size();
+            status.setText(statusText);
             panel.addView(status);
+            if (customSortApplied) {
+                TextView sortStatus = new TextView(this);
+                sortStatus.setTextSize(11);
+                sortStatus.setTextColor(colorSecondary);
+                sortStatus.setText(getSortDescription());
+                LinearLayout.LayoutParams sortStatusParams = new LinearLayout.LayoutParams(-1, -2);
+                sortStatusParams.topMargin = dp(3);
+                panel.addView(sortStatus, sortStatusParams);
+            }
         }
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2); params.bottomMargin = dp(12); panel.setLayoutParams(params);
         return panel;
@@ -1580,10 +1598,13 @@ public class ExpensesActivity extends AppCompatActivity {
             String savedStart = (String) firstDate.getTag();
             String savedEnd = (String) secondDate.getTag();
             List<String> opts = new ArrayList<>();
+            boolean numeric = "NUMBER".equals(type) || isNumericMetricField(
+                    defs.get(field.getSelectedItemPosition()).id,
+                    defs.get(field.getSelectedItemPosition()));
             if ("DATE".equals(type)) {
                 opts.add("За период"); opts.add("Текущий месяц"); opts.add("Текущий год"); opts.add("Последние 7 дней");
-            } else if ("NUMBER".equals(type)) {
-                opts.add("Между значениями"); opts.add("Не меньше"); opts.add("Не больше");
+            } else if (numeric) {
+                opts.add("Между значениями"); opts.add("Больше"); opts.add("Меньше");
             } else { opts.add("Содержит"); opts.add("Точное совпадение"); }
             int selectedFieldId = defs.get(field.getSelectedItemPosition()).id;
             String oldCondition = old != null && old.fieldId == selectedFieldId ? old.condition : "";
@@ -1592,7 +1613,7 @@ public class ExpensesActivity extends AppCompatActivity {
                 if ("this_month".equals(oldCondition)) selected = 1;
                 else if ("this_year".equals(oldCondition)) selected = 2;
                 else if ("last_7_days".equals(oldCondition)) selected = 3;
-            } else if ("NUMBER".equals(type)) {
+            } else if (numeric) {
                 if ("number_min".equals(oldCondition)) selected = 1;
                 else if ("number_max".equals(oldCondition)) selected = 2;
             } else if ("exact".equals(oldCondition)) selected = 1;
@@ -1612,7 +1633,7 @@ public class ExpensesActivity extends AppCompatActivity {
             } else {
                 first.setText(""); second.setText(""); firstDate.setTag(null); secondDate.setTag(null);
             }
-            first.setHint("NUMBER".equals(type) ? "Минимум" : "Текст");
+            first.setHint(numeric ? (selected == 0 ? "Минимум" : "Включительно") : "Текст");
             second.setHint("Максимум");
             updateFilterInputsVisibility(type, selected, first, second, firstDate, secondDate);
             if ("DATE".equals(type)) hint.setText("Для произвольного периода выберите даты начала и окончания.");
@@ -1626,7 +1647,9 @@ public class ExpensesActivity extends AppCompatActivity {
         });
         condition.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                String type = defs.get(field.getSelectedItemPosition()).fieldType;
+                ExpenseFieldDefinitionEntity selectedDef = defs.get(field.getSelectedItemPosition());
+                String type = "DATE".equals(selectedDef.fieldType) ? "DATE"
+                        : (isNumericMetricField(selectedDef.id, selectedDef) ? "NUMBER" : "TEXT");
                 updateFilterInputsVisibility(type, pos, first, second, firstDate, secondDate);
             }
             public void onNothingSelected(android.widget.AdapterView<?> p) {}
@@ -1638,10 +1661,11 @@ public class ExpensesActivity extends AppCompatActivity {
                 .setNegativeButton("Отмена", null).setPositiveButton("Применить", (d, w) -> {
                     ExpenseFieldDefinitionEntity def = defs.get(field.getSelectedItemPosition());
                     String type = def.fieldType;
+                    boolean numeric = "NUMBER".equals(type) || isNumericMetricField(def.id, def);
                     int c = condition.getSelectedItemPosition();
                     String cond;
                     if ("DATE".equals(type)) cond = new String[]{"date_range", "this_month", "this_year", "last_7_days"}[Math.min(c, 3)];
-                    else if ("NUMBER".equals(type)) cond = new String[]{"number_between", "number_min", "number_max"}[Math.min(c, 2)];
+                    else if (numeric) cond = new String[]{"number_between", "number_min", "number_max"}[Math.min(c, 2)];
                     else cond = c == 1 ? "exact" : "contains";
                     String v1 = "DATE".equals(type) ? (String) firstDate.getTag() : first.getText().toString().trim();
                     String v2 = "DATE".equals(type) ? (String) secondDate.getTag() : second.getText().toString().trim();
@@ -1662,7 +1686,7 @@ public class ExpensesActivity extends AppCompatActivity {
             firstDate.setVisibility(View.GONE); secondDate.setVisibility(View.GONE);
             first.setVisibility(View.VISIBLE);
             second.setVisibility(conditionIndex == 0 ? View.VISIBLE : View.GONE);
-            first.setHint(conditionIndex == 0 ? "Минимум" : "Число");
+            first.setHint(conditionIndex == 0 ? "Минимум" : "Включительно");
             second.setHint("Максимум");
         } else {
             firstDate.setVisibility(View.GONE); secondDate.setVisibility(View.GONE);
@@ -1677,39 +1701,175 @@ public class ExpensesActivity extends AppCompatActivity {
         new DatePickerDialog(this,(view,y,m,day)->{ Calendar selected=Calendar.getInstance(); selected.set(y,m,day); SimpleDateFormat f=new SimpleDateFormat("dd.MM.yyyy",Locale.getDefault()); String value=f.format(selected.getTime()); button.setTag(value); button.setText(title+": "+value); },cal.get(Calendar.YEAR),cal.get(Calendar.MONTH),cal.get(Calendar.DAY_OF_MONTH)).show();
     }
 
+    private String getSortDescription() {
+        if (sortMode == null || sortMode.trim().isEmpty()) return "";
+        List<String> descriptions = new ArrayList<>();
+        for (String item : sortMode.split(";")) {
+            boolean ascending = item.startsWith("field_asc:");
+            boolean descending = item.startsWith("field_desc:");
+            if (!ascending && !descending) continue;
+            try {
+                int fieldId = Integer.parseInt(item.substring(item.indexOf(':') + 1));
+                ExpenseFieldDefinitionEntity definition = filterFieldDefinitions.get(fieldId);
+                if (definition == null) continue;
+                descriptions.add(definition.name + " — "
+                        + (ascending ? "по возрастанию" : "по убыванию"));
+            } catch (NumberFormatException ignored) {
+                // Пропускаем повреждённый критерий сортировки.
+            }
+        }
+        return descriptions.isEmpty() ? "" : "Сортировка: " + android.text.TextUtils.join("; ", descriptions);
+    }
+
     private void showSortDialog() {
         List<ExpenseFieldDefinitionEntity> defs = new ArrayList<>();
         for (ExpenseFieldDefinitionEntity def : filterFieldDefinitions.values())
-            if ("NUMBER".equals(def.fieldType) || "DATE".equals(def.fieldType)) defs.add(def);
+            if ("NUMBER".equals(def.fieldType) || "DATE".equals(def.fieldType)
+                    || isNumericMetricField(def.id, def)) defs.add(def);
         java.util.Collections.sort(defs, (a, b) -> Integer.compare(a.sortOrder, b.sortOrder));
         if (defs.isEmpty()) {
             Toast.makeText(this, "Нет числовых или датовых полей для сортировки", Toast.LENGTH_SHORT).show();
             return;
         }
-        List<String> names = new ArrayList<>();
-        for (ExpenseFieldDefinitionEntity def : defs) names.add(def.name);
+
         LinearLayout box = new LinearLayout(this);
         box.setPadding(dp(20), dp(8), dp(20), dp(4));
         box.setOrientation(LinearLayout.VERTICAL);
-        Spinner fieldSpinner = new Spinner(this);
-        fieldSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
-        Spinner directionSpinner = new Spinner(this);
-        List<String> directions = java.util.Arrays.asList("По возрастанию", "По убыванию");
-        directionSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, directions));
-        int currentField = 0, currentDirection = 0;
-        for (int i = 0; i < defs.size(); i++) {
-            String asc = "field_asc:" + defs.get(i).id;
-            String desc = "field_desc:" + defs.get(i).id;
-            if (asc.equals(sortMode)) { currentField = i; currentDirection = 0; }
-            if (desc.equals(sortMode)) { currentField = i; currentDirection = 1; }
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        box.addView(rows);
+        List<LinearLayout> criteria = new ArrayList<>();
+
+        // Перестраивает списки полей: уже выбранное поле исключается из остальных строк.
+        Runnable refreshFieldChoices = () -> {
+            for (LinearLayout currentRow : new ArrayList<>(criteria)) {
+                Spinner currentSpinner = (Spinner) currentRow.getChildAt(0);
+                int currentId = -1;
+                Object tag = currentRow.getTag();
+                if (tag instanceof Integer) currentId = (Integer) tag;
+                List<ExpenseFieldDefinitionEntity> available = new ArrayList<>();
+                for (ExpenseFieldDefinitionEntity def : defs) {
+                    boolean usedElsewhere = false;
+                    for (LinearLayout otherRow : criteria) {
+                        if (otherRow == currentRow) continue;
+                        Object otherTag = otherRow.getTag();
+                        if (otherTag instanceof Integer && ((Integer) otherTag) == def.id) {
+                            usedElsewhere = true;
+                            break;
+                        }
+                    }
+                    if (!usedElsewhere || def.id == currentId) available.add(def);
+                }
+                List<String> labels = new ArrayList<>();
+                int selectedPosition = 0;
+                for (int i = 0; i < available.size(); i++) {
+                    ExpenseFieldDefinitionEntity def = available.get(i);
+                    labels.add(def.name);
+                    if (def.id == currentId) selectedPosition = i;
+                }
+                currentRow.setTag(available.get(selectedPosition).id);
+                currentSpinner.setAdapter(new ArrayAdapter<>(this,
+                        android.R.layout.simple_spinner_dropdown_item, labels));
+                currentSpinner.setSelection(selectedPosition);
+            }
+        };
+
+        Runnable addCriterion = () -> {
+            if (criteria.size() >= defs.size()) {
+                Toast.makeText(this, "Все доступные поля уже добавлены", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            Spinner fieldSpinner = new Spinner(this);
+            Spinner directionSpinner = new Spinner(this);
+            directionSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                    java.util.Arrays.asList("По возрастанию", "По убыванию")));
+            Button remove = new Button(this);
+            remove.setText("×");
+            remove.setAllCaps(false);
+            row.addView(fieldSpinner, new LinearLayout.LayoutParams(0, dp(48), 1));
+            row.addView(directionSpinner, new LinearLayout.LayoutParams(0, dp(48), 1));
+            row.addView(remove, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            int firstUnusedId = -1;
+            for (ExpenseFieldDefinitionEntity def : defs) {
+                boolean used = false;
+                for (LinearLayout existing : criteria) {
+                    Object existingTag = existing.getTag();
+                    if (existingTag instanceof Integer && ((Integer) existingTag) == def.id) { used = true; break; }
+                }
+                if (!used) { firstUnusedId = def.id; break; }
+            }
+            row.setTag(firstUnusedId);
+            criteria.add(row);
+            rows.addView(row);
+            refreshFieldChoices.run();
+            fieldSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                    Object selectedTag = row.getTag();
+                    List<ExpenseFieldDefinitionEntity> available = new ArrayList<>();
+                    for (ExpenseFieldDefinitionEntity def : defs) {
+                        boolean usedElsewhere = false;
+                        for (LinearLayout other : criteria) {
+                            if (other == row) continue;
+                            Object otherTag = other.getTag();
+                            if (otherTag instanceof Integer && ((Integer) otherTag) == def.id) { usedElsewhere = true; break; }
+                        }
+                        if (!usedElsewhere) available.add(def);
+                    }
+                    if (position >= 0 && position < available.size()) {
+                        int newId = available.get(position).id;
+                        if (!(selectedTag instanceof Integer) || ((Integer) selectedTag) != newId) {
+                            row.setTag(newId);
+                            refreshFieldChoices.run();
+                        }
+                    }
+                }
+                @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+            });
+            remove.setOnClickListener(v -> {
+                rows.removeView(row);
+                criteria.remove(row);
+                refreshFieldChoices.run();
+            });
+        };
+
+        if (sortMode != null && !sortMode.isEmpty()) {
+            java.util.HashSet<Integer> restoredIds = new java.util.HashSet<>();
+            for (String item : sortMode.split(";")) {
+                if (item.startsWith("field_asc:") || item.startsWith("field_desc:")) {
+                    int id;
+                    try { id = Integer.parseInt(item.substring(item.indexOf(':') + 1)); }
+                    catch (Exception ignored) { continue; }
+                    boolean exists = false;
+                    for (ExpenseFieldDefinitionEntity def : defs) if (def.id == id) { exists = true; break; }
+                    if (!exists || !restoredIds.add(id)) continue;
+                    addCriterion.run();
+                    LinearLayout row = criteria.get(criteria.size() - 1);
+                    row.setTag(id);
+                    Spinner direction = (Spinner) row.getChildAt(1);
+                    direction.setSelection(item.startsWith("field_desc:") ? 1 : 0);
+                    refreshFieldChoices.run();
+                }
+            }
         }
-        fieldSpinner.setSelection(currentField); directionSpinner.setSelection(currentDirection);
-        box.addView(fieldSpinner); box.addView(directionSpinner);
+        if (criteria.isEmpty()) addCriterion.run();
+        Button add = new Button(this);
+        add.setText("+ Добавить поле сортировки");
+        add.setAllCaps(false);
+        box.addView(add);
+        add.setOnClickListener(v -> addCriterion.run());
         new AlertDialog.Builder(this).setTitle("Сортировка").setView(box)
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Применить", (dialog, which) -> {
-                    ExpenseFieldDefinitionEntity selected = defs.get(fieldSpinner.getSelectedItemPosition());
-                    sortMode = (directionSpinner.getSelectedItemPosition() == 0 ? "field_asc:" : "field_desc:") + selected.id;
+                    List<String> selectedModes = new ArrayList<>();
+                    for (LinearLayout row : criteria) {
+                        Object tag = row.getTag();
+                        if (!(tag instanceof Integer)) continue;
+                        Spinner direction = (Spinner) row.getChildAt(1);
+                        selectedModes.add((direction.getSelectedItemPosition() == 0 ? "field_asc:" : "field_desc:") + tag);
+                    }
+                    sortMode = android.text.TextUtils.join(";", selectedModes);
                     updateExpensesList();
                 }).show();
     }
@@ -1756,14 +1916,34 @@ public class ExpensesActivity extends AppCompatActivity {
             if(matches)result.add(expense);
         }
         if(sortMode!=null&&!sortMode.isEmpty()){
-            final String[] parts=sortMode.split(":"); final boolean ascending=parts[0].equals("field_asc"); final int fieldId=parts.length>1?Integer.parseInt(parts[1]):-1;
-            final ExpenseFieldDefinitionEntity def=filterFieldDefinitions.get(fieldId);
+            final String[] criteria = sortMode.split(";");
             java.util.Collections.sort(result,(a,b)->{
-                String av=effectiveFieldValue(a,fieldId),bv=effectiveFieldValue(b,fieldId); int cmp;
-                if(av==null&&bv==null)cmp=0; else if(av==null)cmp=1; else if(bv==null)cmp=-1;
-                else if(def!=null&&"NUMBER".equals(def.fieldType)) try{cmp=Double.compare(Double.parseDouble(av.replace(',','.')),Double.parseDouble(bv.replace(',','.')));}catch(Exception e){cmp=compareNullable(av,bv);}
-                else try{cmp=Long.compare(parseDate(av),parseDate(bv));}catch(Exception e){cmp=compareNullable(av,bv);}
-                return ascending?cmp:-cmp;
+                for (String criterion : criteria) {
+                    String[] parts = criterion.split(":");
+                    if (parts.length < 2) continue;
+                    boolean ascending = parts[0].equals("field_asc");
+                    int fieldId;
+                    try { fieldId = Integer.parseInt(parts[1]); } catch (Exception e) { continue; }
+                    ExpenseFieldDefinitionEntity def = filterFieldDefinitions.get(fieldId);
+                    String av = effectiveFieldValue(a, fieldId), bv = effectiveFieldValue(b, fieldId);
+                    boolean emptyA = av == null || av.trim().isEmpty();
+                    boolean emptyB = bv == null || bv.trim().isEmpty();
+                    if (emptyA || emptyB) {
+                        if (emptyA != emptyB) return emptyA ? 1 : -1;
+                        continue;
+                    }
+                    int cmp;
+                    if(def!=null&&("NUMBER".equals(def.fieldType) || isNumericMetricField(fieldId, def))) {
+                        try { cmp=Double.compare(Double.parseDouble(av.trim().replace(',','.')),
+                                Double.parseDouble(bv.trim().replace(',','.'))); }
+                        catch(Exception e) { cmp=compareNullable(av,bv); }
+                    } else if (def != null && "DATE".equals(def.fieldType)) {
+                        try { cmp=Long.compare(parseDate(av),parseDate(bv)); }
+                        catch(Exception e) { cmp=compareNullable(av,bv); }
+                    } else cmp=compareNullable(av,bv);
+                    if (cmp != 0) return ascending ? cmp : -cmp;
+                }
+                return 0;
             });
         }
         return result;
@@ -1916,9 +2096,6 @@ public class ExpensesActivity extends AppCompatActivity {
                 content.setVisibility(collapse ? View.GONE : View.VISIBLE);
                 cardUiPreferences.edit().putBoolean(collapsedKey, collapse).apply();
             };
-            // Карточка сворачивается и раскрывается нажатием на заголовок.
-            header.setOnClickListener(v -> toggleCard.run());
-
             card.addView(content);
 
             List<String> displayValues = expenseValuesForDisplay.get(expense.id);
@@ -2075,13 +2252,14 @@ public class ExpensesActivity extends AppCompatActivity {
             card.addView(cardInsertAfter, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(4)));
 
-            // Перемещение карточки запускается удержанием любой её области,
-            // включая верхнюю плашку. Обычное короткое нажатие на плашку сворачивает карточку.
-            View.OnLongClickListener startCardDrag = v -> {
+            // Единый жест для всей карточки: короткое нажатие переключает
+            // сворачивание, удержание 1.5 секунды запускает перетаскивание.
+            // Карандаш переименования исключён из обработки жестов.
+            Runnable startCardDrag = () -> {
                 if (!filterRules.isEmpty() || (searchQuery != null && !searchQuery.trim().isEmpty())
                         || (sortMode != null && !sortMode.isEmpty() && !"date_desc".equals(sortMode))) {
                     Toast.makeText(this, "Сбросьте фильтры и сортировку для перемещения карточек", Toast.LENGTH_SHORT).show();
-                    return true;
+                    return;
                 }
                 ClipData dragData = ClipData.newPlainText("expenseId", String.valueOf(expense.id));
                 Toast.makeText(this, "Перетащите карточку. Синяя линия покажет место вставки.", Toast.LENGTH_SHORT).show();
@@ -2090,12 +2268,9 @@ public class ExpensesActivity extends AppCompatActivity {
                 } else {
                     card.startDrag(dragData, new View.DragShadowBuilder(card), expense.id, 0);
                 }
-                return true;
             };
-            card.setOnLongClickListener(startCardDrag);
-            header.setOnLongClickListener(startCardDrag);
-            cardDragHandle.setOnLongClickListener(startCardDrag);
-            title.setOnLongClickListener(startCardDrag);
+            attachCardGestureRecursively(card, renameButton, cardDragHandle, toggleCard, startCardDrag);
+
             View.OnDragListener cardDropListener = (target, event) -> {
                 int action = event.getAction();
                 if (action == DragEvent.ACTION_DRAG_STARTED) {
@@ -2140,6 +2315,49 @@ public class ExpensesActivity extends AppCompatActivity {
             expensesContainer.addView(card, cardParams);
         }
         renderSavedCharts();
+    }
+
+    private void attachCardGestureRecursively(View view, View excludedView, View dragHandle,
+                                              Runnable toggleCard, Runnable startDrag) {
+        // Карандаш переименования полностью исключён из жестов карточки.
+        if (view == excludedView) return;
+
+        // Долгое нажатие работает в любой области карточки, включая дочерние
+        // элементы. Обычные click-listener'ы не заменяются, поэтому короткое
+        // нажатие сохраняет прежнее поведение сворачивания и раскрытия.
+        view.setLongClickable(true);
+        view.setOnLongClickListener(v -> {
+            GradientDrawable readyBackground = new GradientDrawable();
+            readyBackground.setColor(Color.rgb(225, 239, 255));
+            readyBackground.setCornerRadius(dp(9));
+            dragHandle.setBackground(readyBackground);
+            if (dragHandle instanceof TextView) {
+                ((TextView) dragHandle).setTextColor(colorAccent);
+            }
+            dragHandle.animate().scaleX(1.12f).scaleY(1.12f).setDuration(120).start();
+            dragHandle.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            startDrag.run();
+            // Событие долгого нажатия обработано; обычный click не должен
+            // дополнительно переключить состояние карточки.
+            return true;
+        });
+
+        // На пассивных областях карточки обычный тап сворачивает/раскрывает её.
+        // Интерактивные элементы сохраняют собственные click-действия.
+        boolean isInteractive = view instanceof android.widget.Button
+                || view instanceof android.widget.EditText
+                || view.isClickable();
+        if (!isInteractive) {
+            view.setOnClickListener(v -> toggleCard.run());
+        }
+
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                attachCardGestureRecursively(group.getChildAt(i), excludedView, dragHandle,
+                        toggleCard, startDrag);
+            }
+        }
     }
 
     private void reorderExpenseCards(int draggedId, int targetId, boolean insertAfter) {
@@ -2519,7 +2737,7 @@ public class ExpensesActivity extends AppCompatActivity {
             boolean date = "DATE".equals(def.fieldType);
             boolean numeric = "NUMBER".equals(def.fieldType) || formulaFieldIds.contains(def.id);
             List<String> options = date ? java.util.Arrays.asList("За период", "Текущий месяц", "Текущий год", "Последние 7 дней")
-                    : numeric ? java.util.Arrays.asList("Между значениями", "Не меньше", "Не больше")
+                    : numeric ? java.util.Arrays.asList("Между значениями", "Больше", "Меньше")
                     : java.util.Arrays.asList("Содержит", "Точное совпадение");
             condition.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, options));
             int selected = 0;
@@ -2689,16 +2907,6 @@ public class ExpensesActivity extends AppCompatActivity {
             return;
         }
 
-        if (requestCode == REQUEST_SAVE_ATTACHMENT) {
-            ExpenseAttachmentEntity attachment = pendingDownloadAttachment;
-            pendingDownloadAttachment = null;
-            if (resultCode == RESULT_OK && data != null && data.getData() != null
-                    && attachment != null) {
-                saveAttachmentToUri(attachment, data.getData());
-            }
-            return;
-        }
-
         if (requestCode != REQUEST_ATTACHMENTS) return;
 
         final int expenseId = pendingAttachmentExpenseId;
@@ -2809,9 +3017,20 @@ public class ExpensesActivity extends AppCompatActivity {
 
                 TextView name = new TextView(this);
                 name.setText(attachment.fileName == null ? "Вложение" : attachment.fileName);
-                name.setTextColor(colorText);
+                // Синий подчёркнутый текст показывает, что вложение можно открыть
+                // прямо в приложении, не скачивая его отдельно.
+                name.setTextColor(colorAccent);
                 name.setTextSize(13);
+                name.setPaintFlags(name.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
                 name.setMaxLines(2);
+                name.setContentDescription("Просмотреть файл: " +
+                        (attachment.fileName == null ? "Вложение" : attachment.fileName));
+                name.setOnClickListener(v -> openAttachment(attachment));
+                name.setOnLongClickListener(v -> {
+                    openAttachmentExternally(attachment);
+                    return true;
+                });
+                row.setOnClickListener(v -> openAttachment(attachment));
                 row.addView(name, new LinearLayout.LayoutParams(0,
                         LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
@@ -2857,6 +3076,163 @@ public class ExpensesActivity extends AppCompatActivity {
                 .setPositiveButton("Добавить файлы", (dialog, which) -> chooseAttachments(expense.id))
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    /** Открывает вложение во встроенном просмотрщике. */
+    private void openAttachment(ExpenseAttachmentEntity attachment) {
+        File file = AttachmentStorage.resolve(this, attachment.relativePath);
+        if (file == null || !file.isFile()) {
+            Toast.makeText(this, "Файл вложения не найден", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String mime = attachment.mimeType == null ? "" : attachment.mimeType.toLowerCase(Locale.ROOT);
+        if (mime.startsWith("image/")) {
+            showImageAttachment(file, attachment.fileName);
+        } else if ("application/pdf".equals(mime) || file.getName().toLowerCase(Locale.ROOT).endsWith(".pdf")) {
+            showPdfAttachment(file, attachment.fileName);
+        } else {
+            openAttachmentExternally(attachment);
+        }
+    }
+
+    private void showImageAttachment(File file, String title) {
+        Bitmap bitmap = BitmapFactory.decodeFile(file.getAbsolutePath());
+        if (bitmap == null) {
+            Toast.makeText(this, "Не удалось открыть изображение", Toast.LENGTH_LONG).show();
+            return;
+        }
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(bitmap);
+        image.setAdjustViewBounds(true);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setBackgroundColor(Color.rgb(24, 24, 24));
+        int maxHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.72f);
+        image.setMaxHeight(maxHeight);
+        new AlertDialog.Builder(this)
+                .setTitle(title == null ? "Изображение" : title)
+                .setView(image)
+                .setPositiveButton("Открыть внешним приложением", (d, w) -> {
+                    bitmap.recycle();
+                    // Внешний просмотрщик получает доступ через FileProvider.
+                    openAttachmentExternallyByFile(file, "image/*");
+                })
+                .setNegativeButton("Закрыть", (d, w) -> bitmap.recycle())
+                .setOnCancelListener(d -> { if (!bitmap.isRecycled()) bitmap.recycle(); })
+                .show();
+    }
+
+    /** PDF-просмотр постранично: не загружает весь документ в память. */
+    private void showPdfAttachment(File file, String title) {
+        ParcelFileDescriptor descriptor = null;
+        PdfRenderer renderer = null;
+        try {
+            descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+            renderer = new PdfRenderer(descriptor);
+            if (renderer.getPageCount() == 0) throw new IllegalStateException("PDF не содержит страниц");
+
+            final ParcelFileDescriptor pdfDescriptor = descriptor;
+            final PdfRenderer pdfRenderer = renderer;
+            final int[] currentPage = {0};
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(8), dp(8), dp(8), dp(8));
+            ImageView pageImage = new ImageView(this);
+            pageImage.setAdjustViewBounds(true);
+            pageImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            pageImage.setBackgroundColor(Color.rgb(235, 235, 235));
+            root.addView(pageImage, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+            TextView pageLabel = new TextView(this);
+            pageLabel.setGravity(android.view.Gravity.CENTER);
+            pageLabel.setPadding(0, dp(6), 0, dp(6));
+            root.addView(pageLabel);
+
+            LinearLayout controls = new LinearLayout(this);
+            controls.setGravity(android.view.Gravity.CENTER);
+            Button previous = new Button(this);
+            previous.setText("Назад");
+            previous.setAllCaps(false);
+            Button next = new Button(this);
+            next.setText("Далее");
+            next.setAllCaps(false);
+            controls.addView(previous);
+            controls.addView(next);
+            root.addView(controls);
+
+            Runnable renderPage = () -> {
+                PdfRenderer.Page page = null;
+                try {
+                    page = pdfRenderer.openPage(currentPage[0]);
+                    float scale = Math.min(2.0f, Math.max(1.0f,
+                            getResources().getDisplayMetrics().density));
+                    int width = Math.max(1, (int) (page.getWidth() * scale));
+                    int height = Math.max(1, (int) (page.getHeight() * scale));
+                    Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    bitmap.eraseColor(Color.WHITE);
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    Bitmap old = (Bitmap) pageImage.getTag();
+                    pageImage.setImageBitmap(bitmap);
+                    pageImage.setTag(bitmap);
+                    if (old != null && !old.isRecycled()) old.recycle();
+                    pageLabel.setText("Страница " + (currentPage[0] + 1) + " из " + pdfRenderer.getPageCount());
+                    previous.setEnabled(currentPage[0] > 0);
+                    next.setEnabled(currentPage[0] < pdfRenderer.getPageCount() - 1);
+                } catch (Exception e) {
+                    Toast.makeText(this, "Ошибка отображения страницы PDF", Toast.LENGTH_LONG).show();
+                } finally {
+                    if (page != null) page.close();
+                }
+            };
+            previous.setOnClickListener(v -> { if (currentPage[0] > 0) { currentPage[0]--; renderPage.run(); } });
+            next.setOnClickListener(v -> { if (currentPage[0] < pdfRenderer.getPageCount() - 1) { currentPage[0]++; renderPage.run(); } });
+            renderPage.run();
+
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(title == null ? "PDF-документ" : title)
+                    .setView(root)
+                    .setPositiveButton("Открыть внешним приложением", (d, w) ->
+                            openAttachmentExternallyByFile(file, "application/pdf"))
+                    .setNegativeButton("Закрыть", null)
+                    .create();
+            dialog.setOnDismissListener(d -> {
+                Bitmap last = (Bitmap) pageImage.getTag();
+                if (last != null && !last.isRecycled()) last.recycle();
+                pdfRenderer.close();
+                try { pdfDescriptor.close(); } catch (Exception ignored) {}
+            });
+            dialog.show();
+        } catch (Exception e) {
+            try { if (renderer != null) renderer.close(); } catch (Exception ignored) {}
+            try { if (descriptor != null) descriptor.close(); } catch (Exception ignored) {}
+            Toast.makeText(this, "Не удалось открыть PDF: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Открывает файл внешним приложением, предоставляя только временный read-доступ. */
+    private void openAttachmentExternally(ExpenseAttachmentEntity attachment) {
+        File file = AttachmentStorage.resolve(this, attachment.relativePath);
+        String mime = attachment.mimeType == null ? "*/*" : attachment.mimeType;
+        openAttachmentExternallyByFile(file, mime);
+    }
+
+    private void openAttachmentExternallyByFile(File file, String mimeType) {
+        if (file == null || !file.isFile()) {
+            Toast.makeText(this, "Файл вложения не найден", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this,
+                    getPackageName() + ".fileprovider", file);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, mimeType);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent, "Открыть файл"));
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, "Нет приложения для открытия этого файла", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Не удалось открыть файл: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     /**
