@@ -177,16 +177,27 @@ public class ExpensesActivity extends AppCompatActivity {
             categoryNameTitle.setText(categoryName);
         }
 
+        Button addChartButton = findViewById(R.id.addChartButton);
+        if (addChartButton != null) {
+            addChartButton.setOnClickListener(v -> showChartEditor(null, -1));
+        }
+
+        Button toggleFeaturesButton = findViewById(R.id.toggleFeaturesButton);
+        LinearLayout featureActionsContainer = findViewById(R.id.featureActionsContainer);
+        if (toggleFeaturesButton != null && featureActionsContainer != null) {
+            toggleFeaturesButton.setOnClickListener(v -> {
+                boolean show = featureActionsContainer.getVisibility() != View.VISIBLE;
+                featureActionsContainer.setVisibility(show ? View.VISIBLE : View.GONE);
+                toggleFeaturesButton.setText(show
+                        ? "Дополнительные функции  ▴"
+                        : "Дополнительные функции  ▾");
+            });
+        }
+
         addReminderButton = findViewById(R.id.addReminderButton);
         if (addReminderButton != null) {
             addReminderButton.setOnClickListener(v -> showRemindersDialog());
         }
-
-        Button addExpenseButton = findViewById(R.id.addExpenseButton);
-
-        addExpenseButton.setOnClickListener(v ->
-                showExpenseDialog(null)
-        );
 
         // Управление общими параметрами во вкладке «Расходы».
         Button manageConstantsButton = findViewById(R.id.manageConstantsButton);
@@ -2004,6 +2015,7 @@ public class ExpensesActivity extends AppCompatActivity {
         // ни свёрнутые блоки, ни другие элементы отдельных расходов.
         if (allExpensesHidden && !isEmpty) {
             emptyExpensesMessage.setVisibility(View.GONE);
+            addAddCardButton();
             renderSavedCharts();
             return;
         }
@@ -2288,11 +2300,19 @@ public class ExpensesActivity extends AppCompatActivity {
                 if (action == DragEvent.ACTION_DRAG_EXITED || action == DragEvent.ACTION_DRAG_ENDED) {
                     cardInsertBefore.setVisibility(View.GONE);
                     cardInsertAfter.setVisibility(View.GONE);
-                    cardInsertBefore.setVisibility(View.GONE);
-                    cardInsertAfter.setVisibility(View.GONE);
                     card.setBackground(cardBackground);
                     card.setElevation(dp(1));
-                    cardDragHandle.setText("⠿");
+
+                    // Завершаем визуальное состояние удержания даже при отмене
+                    // перетаскивания (ACTION_DRAG_ENDED приходит и без DROP).
+                    if (action == DragEvent.ACTION_DRAG_ENDED) {
+                        cardDragHandle.animate().cancel();
+                        cardDragHandle.setScaleX(1f);
+                        cardDragHandle.setScaleY(1f);
+                        cardDragHandle.setBackground(null);
+                        cardDragHandle.setTextColor(colorSecondary);
+                        cardDragHandle.setText("⠿");
+                    }
                     return true;
                 }
                 if (action == DragEvent.ACTION_DROP) {
@@ -2305,6 +2325,11 @@ public class ExpensesActivity extends AppCompatActivity {
                     }
                     card.setBackground(cardBackground);
                     card.setElevation(dp(1));
+                    cardDragHandle.animate().cancel();
+                    cardDragHandle.setScaleX(1f);
+                    cardDragHandle.setScaleY(1f);
+                    cardDragHandle.setBackground(null);
+                    cardDragHandle.setTextColor(colorSecondary);
                     cardDragHandle.setText("⠿");
                     return true;
                 }
@@ -2314,7 +2339,28 @@ public class ExpensesActivity extends AppCompatActivity {
 
             expensesContainer.addView(card, cardParams);
         }
+        // Кнопка добавления располагается после последней карточки, а не в шапке экрана.
+        addAddCardButton();
         renderSavedCharts();
+    }
+
+    private void addAddCardButton() {
+        Button addCardButton = new Button(this);
+        addCardButton.setText("+ Добавить карточку");
+        addCardButton.setAllCaps(false);
+        addCardButton.setTextSize(14);
+        addCardButton.setTypeface(null, Typeface.BOLD);
+        addCardButton.setTextColor(Color.WHITE);
+        addCardButton.setBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(colorAccent));
+        addCardButton.setMinHeight(0);
+        addCardButton.setMinimumHeight(0);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        params.topMargin = dp(2);
+        params.bottomMargin = dp(14);
+        expensesContainer.addView(addCardButton, params);
+        addCardButton.setOnClickListener(v -> showExpenseDialog(null));
     }
 
     private void attachCardGestureRecursively(View view, View excludedView, View dragHandle,
@@ -2454,15 +2500,6 @@ public class ExpensesActivity extends AppCompatActivity {
     }
 
     private void renderSavedCharts() {
-        Button addChart = new Button(this);
-        addChart.setText("+ Создать график"); addChart.setAllCaps(false);
-        addChart.setTextColor(Color.WHITE);
-        addChart.setBackgroundTintList(android.content.res.ColorStateList.valueOf(colorAccent));
-        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(-1, dp(48));
-        addParams.topMargin = dp(16); addParams.bottomMargin = dp(12);
-        expensesContainer.addView(addChart, addParams);
-        addChart.setOnClickListener(v -> showChartEditor(null, -1));
-
         List<ChartConfig> configs = readChartConfigs();
         for (int i = 0; i < configs.size(); i++) {
             final int index = i; ChartConfig config = configs.get(i);
@@ -2493,7 +2530,7 @@ public class ExpensesActivity extends AppCompatActivity {
                     : buildCombinedChartData(config, comparedConfig);
             ExpenseChartView chart = new ExpenseChartView(this);
             chart.setData(data.labels, data.seriesNames, data.seriesValues, "bar".equals(config.type));
-            card.addView(chart, new LinearLayout.LayoutParams(-1, dp(260)));
+            card.addView(chart, new LinearLayout.LayoutParams(-1, dp(340)));
             if (data.labels.isEmpty()) {
                 TextView empty = new TextView(this);
                 empty.setText("Нет данных для построения графика. Проверьте заполнение измерения и метрики, а также фильтры.");
