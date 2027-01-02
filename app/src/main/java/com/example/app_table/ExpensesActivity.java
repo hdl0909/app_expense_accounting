@@ -2302,9 +2302,6 @@ public class ExpensesActivity extends AppCompatActivity {
                     cardInsertAfter.setVisibility(View.GONE);
                     card.setBackground(cardBackground);
                     card.setElevation(dp(1));
-
-                    // Завершаем визуальное состояние удержания даже при отмене
-                    // перетаскивания (ACTION_DRAG_ENDED приходит и без DROP).
                     if (action == DragEvent.ACTION_DRAG_ENDED) {
                         cardDragHandle.animate().cancel();
                         cardDragHandle.setScaleX(1f);
@@ -3038,6 +3035,7 @@ public class ExpensesActivity extends AppCompatActivity {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(16), dp(8), dp(16), dp(8));
+        final AlertDialog[] attachmentsDialogRef = new AlertDialog[1];
 
         if (attachments == null || attachments.isEmpty()) {
             TextView empty = new TextView(this);
@@ -3093,8 +3091,12 @@ public class ExpensesActivity extends AppCompatActivity {
                                 database.expenseAttachmentDao().delete(attachment);
                                 AttachmentStorage.delete(this, attachment.relativePath);
                                 runOnUiThread(() -> {
+                                    // После удаления закрываем окно вложений целиком.
+                                    // Повторное открытие здесь создавало второй диалог
+                                    // поверх первого, из-за чего требовалось нажимать
+                                    // «Закрыть» дважды.
+                                    if (attachmentsDialogRef[0] != null) attachmentsDialogRef[0].dismiss();
                                     loadExpenses();
-                                    showAttachmentsDialog(expense);
                                 });
                             });
                         }).show());
@@ -3107,12 +3109,14 @@ public class ExpensesActivity extends AppCompatActivity {
             }
         }
 
-        new AlertDialog.Builder(this)
+        AlertDialog attachmentsDialog = new AlertDialog.Builder(this)
                 .setTitle("Вложения к расходу")
                 .setView(content)
                 .setPositiveButton("Добавить файлы", (dialog, which) -> chooseAttachments(expense.id))
                 .setNegativeButton("Закрыть", null)
-                .show();
+                .create();
+        attachmentsDialogRef[0] = attachmentsDialog;
+        attachmentsDialog.show();
     }
 
     /** Открывает вложение во встроенном просмотрщике. */
