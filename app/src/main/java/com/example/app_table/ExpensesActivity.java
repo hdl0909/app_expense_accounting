@@ -94,6 +94,7 @@ public class ExpensesActivity extends AppCompatActivity {
     private List<ExpenseEntity> expenses = new ArrayList<>();
     private final Map<Integer, List<String>> expenseValuesForDisplay = new HashMap<>();
     private final Map<Integer, List<ExpenseAttachmentEntity>> attachmentsForDisplay = new HashMap<>();
+    private final Map<Integer, List<ExpenseEntity>> childrenForDisplay = new HashMap<>();
     private final Map<Integer, Map<Integer, String>> rawFieldValues = new HashMap<>();
     private final Map<Integer, ExpenseFieldDefinitionEntity> filterFieldDefinitions = new HashMap<>();
     // Поля, в которых хотя бы в одной карточке сохранена формула.
@@ -239,6 +240,12 @@ public class ExpensesActivity extends AppCompatActivity {
     private void loadExpenses() {
         databaseExecutor.execute(() -> {
             List<ExpenseEntity> loaded = database.expenseDao().getByCategoryId(categoryId);
+            Map<Integer, List<ExpenseEntity>> loadedChildren = new HashMap<>();
+            for (ExpenseEntity item : loaded) {
+                if (item.parentExpenseId != null) {
+                    loadedChildren.computeIfAbsent(item.parentExpenseId, k -> new ArrayList<>()).add(item);
+                }
+            }
             List<ExpenseFieldDefinitionEntity> definitions =
                     database.expenseFieldDefinitionDao().getByCategoryId(categoryId);
             Map<Integer, ExpenseFieldDefinitionEntity> definitionMap = new HashMap<>();
@@ -295,6 +302,8 @@ public class ExpensesActivity extends AppCompatActivity {
                 formulaFieldIds.addAll(loadedFormulaFieldIds);
                 attachmentsForDisplay.clear();
                 attachmentsForDisplay.putAll(loadedAttachments);
+                childrenForDisplay.clear();
+                childrenForDisplay.putAll(loadedChildren);
                 updateExpensesList();
             });
         });
@@ -320,8 +329,23 @@ public class ExpensesActivity extends AppCompatActivity {
     private void showExpenseDialog(ExpenseEntity existingExpense) {
         boolean editing = existingExpense != null;
         databaseExecutor.execute(() -> {
-            List<ExpenseFieldDefinitionEntity> definitions =
-                    database.expenseFieldDefinitionDao().getByCategoryId(categoryId);
+            ExpenseCardTemplateEntity rootTemplate = database.expenseCardTemplateDao().getRootTemplate(categoryId);
+            if (rootTemplate == null) {
+                rootTemplate = new ExpenseCardTemplateEntity(categoryId, null, "Основная карточка", 0);
+                rootTemplate.id = (int) database.expenseCardTemplateDao().insert(rootTemplate);
+            }
+            int selectedTemplateId = editing ? existingExpense.templateId : rootTemplate.id;
+            // Для вложенных карточек набор полей общий для всего уровня вложенности,
+            // а не для конкретного имени шаблона («День», «Ночь» и т. п.).
+            if (editing) {
+                FormulaRecalculator.normalizeNestedFieldScopes(database, categoryId);
+            }
+            int fieldScopeId = editing
+                    ? FormulaRecalculator.getFieldScopeId(database, existingExpense)
+                    : selectedTemplateId;
+            List<ExpenseFieldDefinitionEntity> definitions = fieldScopeId != 0
+                    ? database.expenseFieldDefinitionDao().getByTemplateIdAndCategoryId(fieldScopeId, categoryId)
+                    : database.expenseFieldDefinitionDao().getByCategoryId(categoryId);
             List<ExpenseFieldValueEntity> oldValues;
             ExpenseEntity expenseForDialog = existingExpense;
             if (editing) {
@@ -332,9 +356,11 @@ public class ExpensesActivity extends AppCompatActivity {
                 oldValues = getFormulaTemplatesFromPreviousExpense();
                 ExpenseEntity draft = new ExpenseEntity(categoryId, 0L, System.currentTimeMillis(), null);
                 draft.title = "";
+                draft.templateId = selectedTemplateId;
                 draft.isDraft = true;
                 long draftId = database.expenseDao().insert(draft);
                 draft.id = (int) draftId;
+                ensureNestedInstancesForParent(draft);
                 expenseForDialog = draft;
                 if (!oldValues.isEmpty()) {
                     List<ExpenseFieldValueEntity> draftFormulas = new ArrayList<>();
@@ -368,8 +394,10 @@ public class ExpensesActivity extends AppCompatActivity {
         }
 
         ExpenseEntity latestExpense = null;
+        ExpenseCardTemplateEntity rootTemplate = database.expenseCardTemplateDao().getRootTemplate(categoryId);
         for (ExpenseEntity expense : categoryExpenses) {
-            if (expense == null) continue;
+            if (expense == null || expense.parentExpenseId != null
+                    || (rootTemplate != null && expense.templateId != rootTemplate.id)) continue;
             if (latestExpense == null
                     || expense.date > latestExpense.date
                     || (expense.date == latestExpense.date && expense.id > latestExpense.id)) {
@@ -569,12 +597,14 @@ public class ExpensesActivity extends AppCompatActivity {
                                     value.formulaExpression, value.calculatedValue));
                         }
                         if (!finalValues.isEmpty()) database.expenseFieldValueDao().insertAll(finalValues);
-                        // Формула поля общая для категории: синхронизируем её с другими карточками.
+                        // Формула является частью определения поля соответствующего шаблона:
+                        // распространяем её на все экземпляры карточек этого уровня,
+                        // включая карточки под другими родителями.
                         for (ExpenseFieldValueEntity savedValue : finalValues) {
                             if (savedValue.formulaExpression != null
                                     && !savedValue.formulaExpression.trim().isEmpty()) {
-                                FormulaRecalculator.synchronizeFormulaAcrossCategory(
-                                        database, categoryId, savedValue.fieldDefinitionId,
+                                FormulaRecalculator.synchronizeFormulaAcrossTemplate(
+                                        database, expenseId, savedValue.fieldDefinitionId,
                                         savedValue.formulaExpression);
                             }
                         }
@@ -630,6 +660,17 @@ public class ExpensesActivity extends AppCompatActivity {
             database.expenseDao().update(entity);
             database.expenseFieldValueDao().deleteByExpenseId(expenseId);
             if (!snapshot.isEmpty()) database.expenseFieldValueDao().insertAll(snapshot);
+            // Автосохранение должно соблюдать те же правила общих формул,
+            // что и кнопка «Сохранить».
+            for (ExpenseFieldValueEntity savedValue : snapshot) {
+                if (savedValue.formulaExpression != null
+                        && !savedValue.formulaExpression.trim().isEmpty()) {
+                    FormulaRecalculator.synchronizeFormulaAcrossTemplate(
+                            database, expenseId, savedValue.fieldDefinitionId,
+                            savedValue.formulaExpression);
+                }
+            }
+            FormulaRecalculator.recalculateAll(database);
         });
     }
 
@@ -661,7 +702,37 @@ public class ExpensesActivity extends AppCompatActivity {
                     }
                     databaseExecutor.execute(() -> {
                         ExpenseEntity fresh = database.expenseDao().getById(expense.id);
-                        if (fresh != null) { fresh.title = newTitle; database.expenseDao().update(fresh); }
+                        if (fresh != null && fresh.parentExpenseId != null) {
+                            ExpenseEntity parent = database.expenseDao().getById(fresh.parentExpenseId);
+                            ExpenseCardTemplateEntity duplicate = parent == null ? null
+                                    : database.expenseCardTemplateDao().findByName(
+                                            categoryId, parent.templateId, newTitle);
+                            if (duplicate != null && duplicate.id != fresh.templateId) {
+                                runOnUiThread(() -> Toast.makeText(this,
+                                        "У этого родителя уже есть вложенная карточка с таким названием",
+                                        Toast.LENGTH_LONG).show());
+                                return;
+                            }
+                        }
+                        if (fresh != null) {
+                            fresh.title = newTitle;
+                            database.expenseDao().update(fresh);
+                            if (fresh.parentExpenseId != null) {
+                                ExpenseCardTemplateEntity template = database.expenseCardTemplateDao().getById(fresh.templateId);
+                                if (template != null) {
+                                    String oldTemplateName = template.name;
+                                    template.name = newTitle;
+                                    database.expenseCardTemplateDao().update(template);
+                                    FormulaRecalculator.renameCardReferences(database, categoryId,
+                                            oldTemplateName, newTitle);
+                                    for (ExpenseEntity sibling : database.expenseDao().getByTemplateId(fresh.templateId)) {
+                                        sibling.title = newTitle;
+                                        database.expenseDao().update(sibling);
+                                    }
+                                }
+                            }
+                        }
+                        FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(this::loadExpenses);
                     });
                 }).show();
@@ -1478,7 +1549,32 @@ public class ExpensesActivity extends AppCompatActivity {
                             false, definitions.size());
                     definition.options = "CATEGORY".equals(type) ? options : null;
                     databaseExecutor.execute(() -> {
+                        ExpenseEntity owner = database.expenseDao().getById(expenseId);
+                        if (owner == null) {
+                            runOnUiThread(() -> Toast.makeText(this,
+                                    "Не удалось определить карточку для нового поля",
+                                    Toast.LENGTH_LONG).show());
+                            return;
+                        }
+
+                        // Корневые поля остаются привязаны к корневому шаблону.
+                        // Все вложенные карточки одного уровня (включая «День» и «Ночь»)
+                        // используют общий scope: -1 для первого уровня, -2 для второго и т. д.
+                        FormulaRecalculator.normalizeNestedFieldScopes(database, categoryId);
+                        definition.templateId = FormulaRecalculator.getFieldScopeId(database, owner);
                         definition.id = (int) database.expenseFieldDefinitionDao().insert(definition);
+
+                        // Добавляем пустое значение для каждой карточки на этом уровне.
+                        List<ExpenseEntity> sameLevelCards = FormulaRecalculator
+                                .getExpensesAtSameLevel(database, owner);
+                        List<ExpenseFieldValueEntity> emptyValues = new ArrayList<>();
+                        for (ExpenseEntity sameLevelCard : sameLevelCards) {
+                            emptyValues.add(new ExpenseFieldValueEntity(
+                                    sameLevelCard.id, definition.id, "", null, null));
+                        }
+                        if (!emptyValues.isEmpty()) {
+                            database.expenseFieldValueDao().insertAll(emptyValues);
+                        }
                         FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(() -> {
                             definitions.add(definition);
@@ -1914,6 +2010,7 @@ public class ExpensesActivity extends AppCompatActivity {
     private List<ExpenseEntity> getFilteredAndSortedExpenses() {
         List<ExpenseEntity> result=new ArrayList<>(); String query=searchQuery==null?"":searchQuery.trim().toLowerCase(Locale.ROOT);
         for(ExpenseEntity expense:expenses){
+            if (expense.parentExpenseId != null) continue;
             if(!query.isEmpty()){
                 boolean found=expense.description!=null&&expense.description.toLowerCase(Locale.ROOT).contains(query);
                 Map<Integer,String> values=rawFieldValues.get(expense.id);
@@ -2334,11 +2431,243 @@ public class ExpensesActivity extends AppCompatActivity {
             };
             setDragListenerRecursively(card, cardDropListener);
 
+            renderNestedCards(content, expense, 1, cardUiPreferences);
             expensesContainer.addView(card, cardParams);
         }
         // Кнопка добавления располагается после последней карточки, а не в шапке экрана.
         addAddCardButton();
         renderSavedCharts();
+    }
+
+    /** Рекурсивное отображение дочерних карточек. Каждая карточка использует шаблон своего уровня. */
+    private void renderNestedCards(LinearLayout parentContainer, ExpenseEntity parentExpense,
+                                   int depth, SharedPreferences preferences) {
+        List<ExpenseEntity> children = childrenForDisplay.get(parentExpense.id);
+        if (children != null) {
+            for (ExpenseEntity child : children) {
+                LinearLayout wrapper = new LinearLayout(this);
+                wrapper.setOrientation(LinearLayout.VERTICAL);
+                // Не наращиваем горизонтальный отступ на каждом уровне:
+                // иначе после нескольких вложений полезная ширина почти исчезает.
+                // Иерархию показываем рамкой и фоном, а не бесконечным сдвигом вправо.
+                wrapper.setPadding(dp(9), dp(8), dp(9), dp(8));
+                int[] levelColors = new int[] {
+                        Color.rgb(224, 233, 245), Color.rgb(222, 235, 250),
+                        Color.rgb(226, 239, 235), Color.rgb(242, 233, 220)
+                };
+                int levelColor = levelColors[Math.min(Math.max(depth - 1, 0), levelColors.length - 1)];
+                GradientDrawable nestedBackground = new GradientDrawable();
+                nestedBackground.setColor(depth % 2 == 0 ? Color.rgb(250, 252, 255) : Color.WHITE);
+                nestedBackground.setCornerRadius(dp(10));
+                nestedBackground.setStroke(dp(1), levelColor);
+                wrapper.setBackground(nestedBackground);
+                LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                wp.leftMargin = dp(3);
+                wp.rightMargin = dp(3);
+                wp.topMargin = dp(7);
+                parentContainer.addView(wrapper, wp);
+
+                LinearLayout header = new LinearLayout(this);
+                header.setGravity(Gravity.CENTER_VERTICAL);
+                TextView nestedDragHandle = new TextView(this);
+                nestedDragHandle.setText("⠿");
+                nestedDragHandle.setTextSize(19);
+                nestedDragHandle.setTextColor(colorSecondary);
+                nestedDragHandle.setGravity(Gravity.CENTER);
+                nestedDragHandle.setContentDescription("Удерживайте, чтобы переместить вложенную карточку");
+                header.addView(nestedDragHandle, new LinearLayout.LayoutParams(dp(28), dp(34)));
+                TextView name = new TextView(this);
+                name.setText(child.title == null || child.title.trim().isEmpty() ? "Вложенная карточка" : child.title);
+                name.setTextColor(Color.rgb(38, 54, 75));
+                name.setTypeface(null, Typeface.BOLD);
+                name.setTextSize(14);
+                name.setMaxLines(2);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                name.setPadding(dp(4), dp(2), dp(4), dp(2));
+                header.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                TextView edit = new TextView(this);
+                edit.setText("✎"); edit.setTextSize(18); edit.setTextColor(colorAccent);
+                header.addView(edit, new LinearLayout.LayoutParams(dp(34), dp(34)));
+                edit.setOnClickListener(v -> showRenameExpenseDialog(child));
+                wrapper.addView(header);
+                nestedDragHandle.setOnLongClickListener(v -> {
+                    android.content.ClipData data = android.content.ClipData.newPlainText("nestedExpenseId", String.valueOf(child.id));
+                    if (android.os.Build.VERSION.SDK_INT >= 24) wrapper.startDragAndDrop(data,
+                            new View.DragShadowBuilder(wrapper), child.id, 0);
+                    else wrapper.startDrag(data, new View.DragShadowBuilder(wrapper), child.id, 0);
+                    return true;
+                });
+                wrapper.setOnDragListener((target, event) -> {
+                    if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) {
+                        return event.getClipDescription() != null
+                                && "nestedExpenseId".contentEquals(event.getClipDescription().getLabel());
+                    }
+                    if (event.getAction() == DragEvent.ACTION_DROP) {
+                        try {
+                            int dragged = Integer.parseInt(event.getClipData().getItemAt(0).getText().toString());
+                            reorderNestedCards(parentExpense.id, dragged, child.id,
+                                    event.getY() >= wrapper.getHeight() / 2f);
+                        } catch (Exception ignored) { }
+                        return true;
+                    }
+                    return true;
+                });
+
+                LinearLayout childContent = new LinearLayout(this);
+                childContent.setOrientation(LinearLayout.VERTICAL);
+                String childCollapsedKey = "collapsed_" + categoryId + "_" + child.id;
+                boolean childCollapsed = preferences.getBoolean(childCollapsedKey, false);
+                childContent.setVisibility(childCollapsed ? View.GONE : View.VISIBLE);
+                header.setOnClickListener(v -> {
+                    boolean collapse = childContent.getVisibility() == View.VISIBLE;
+                    childContent.setVisibility(collapse ? View.GONE : View.VISIBLE);
+                    preferences.edit().putBoolean(childCollapsedKey, collapse).apply();
+                });
+                wrapper.addView(childContent);
+                List<String> lines = expenseValuesForDisplay.get(child.id);
+                if (lines != null) for (String line : lines) {
+                    TextView value = new TextView(this);
+                    value.setText(line); value.setTextSize(12); value.setTextColor(colorSecondary);
+                    childContent.addView(value);
+                }
+                if (child.description != null && !child.description.trim().isEmpty()) {
+                    TextView comment = new TextView(this);
+                    comment.setText("Комментарий: " + child.description);
+                    comment.setTextSize(12); comment.setTextColor(colorSecondary);
+                    childContent.addView(comment);
+                }
+                List<ExpenseAttachmentEntity> childAttachments = attachmentsForDisplay.get(child.id);
+                if (childAttachments != null && !childAttachments.isEmpty()) {
+                    TextView files = new TextView(this);
+                    files.setText("Вложения: " + childAttachments.size());
+                    files.setTextColor(colorAccent);
+                    files.setOnClickListener(v -> showAttachmentsDialog(child));
+                    childContent.addView(files);
+                }
+                LinearLayout actions = new LinearLayout(this);
+                actions.setOrientation(LinearLayout.HORIZONTAL);
+                Button editButton = new Button(this);
+                editButton.setText("Изменить"); editButton.setAllCaps(false); editButton.setTextSize(10);
+                editButton.setOnClickListener(v -> showExpenseDialog(child));
+                actions.addView(editButton, new LinearLayout.LayoutParams(0, dp(34), 1));
+                Button filesButton = new Button(this);
+                filesButton.setText("Файлы"); filesButton.setAllCaps(false); filesButton.setTextSize(10);
+                filesButton.setOnClickListener(v -> chooseAttachments(child.id));
+                actions.addView(filesButton, new LinearLayout.LayoutParams(0, dp(34), 1));
+                Button delete = new Button(this);
+                delete.setText("Удалить"); delete.setAllCaps(false); delete.setTextSize(10);
+                delete.setOnClickListener(v -> showDeleteConfirmation(child));
+                actions.addView(delete, new LinearLayout.LayoutParams(0, dp(34), 1));
+                childContent.addView(actions);
+                renderNestedCards(childContent, child, depth + 1, preferences);
+            }
+        }
+        Button addChild = new Button(this);
+        addChild.setText("+ Добавить вложенную карточку");
+        addChild.setAllCaps(false);
+        addChild.setTextColor(colorAccent);
+        addChild.setTextSize(12);
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(-1, dp(42));
+        addParams.leftMargin = dp(3);
+        addParams.rightMargin = dp(3);
+        addParams.topMargin = dp(7);
+        parentContainer.addView(addChild, addParams);
+        addChild.setOnClickListener(v -> showCreateNestedCardDialog(parentExpense));
+    }
+
+    /** Создаёт все уже определённые дочерние шаблоны для нового экземпляра карточки. */
+    private void ensureNestedInstancesForParent(ExpenseEntity parent) {
+        List<ExpenseCardTemplateEntity> templates = database.expenseCardTemplateDao().getChildren(parent.templateId);
+        for (ExpenseCardTemplateEntity template : templates) {
+            ExpenseEntity child = database.expenseDao().getChildByTemplate(parent.id, template.id);
+            if (child == null) {
+                child = new ExpenseEntity(categoryId, 0L, System.currentTimeMillis(), null);
+                child.parentExpenseId = parent.id;
+                child.templateId = template.id;
+                child.title = template.name;
+                child.sortOrder = database.expenseDao().getChildren(parent.id).size();
+                child.isDraft = false;
+                child.id = (int) database.expenseDao().insert(child);
+            }
+            ensureNestedInstancesForParent(child);
+        }
+    }
+
+    private void reorderNestedCards(int parentId, int draggedId, int targetId, boolean insertAfter) {
+        databaseExecutor.execute(() -> {
+            List<ExpenseEntity> ordered = database.expenseDao().getChildren(parentId);
+            int from = -1, to = -1;
+            for (int i = 0; i < ordered.size(); i++) {
+                if (ordered.get(i).id == draggedId) from = i;
+                if (ordered.get(i).id == targetId) to = i;
+            }
+            if (from < 0 || to < 0 || from == to) return;
+            ExpenseEntity moving = ordered.remove(from);
+            if (from < to) to--;
+            int index = Math.max(0, Math.min(ordered.size(), to + (insertAfter ? 1 : 0)));
+            ordered.add(index, moving);
+            for (int i = 0; i < ordered.size(); i++) {
+                ordered.get(i).sortOrder = i + 1;
+                database.expenseDao().update(ordered.get(i));
+            }
+            runOnUiThread(this::loadExpenses);
+        });
+    }
+
+    private void showCreateNestedCardDialog(ExpenseEntity parentExpense) {
+        // Поле ввода размещено в отдельном контейнере с теми же боковыми
+        // отступами, что и содержимое диалога, строго под его заголовком.
+        LinearLayout dialogContent = new LinearLayout(this);
+        dialogContent.setOrientation(LinearLayout.VERTICAL);
+        dialogContent.setPadding(dp(24), dp(8), dp(24), dp(4));
+
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setTextSize(16);
+        input.setHint("Название вложенной карточки");
+        input.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dialogContent.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Новая вложенная карточка")
+                .setView(dialogContent)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Создать", (dialog, which) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) { Toast.makeText(this, "Введите название", Toast.LENGTH_SHORT).show(); return; }
+                    databaseExecutor.execute(() -> {
+                        ExpenseCardTemplateEntity template = database.expenseCardTemplateDao()
+                                .findByName(categoryId, parentExpense.templateId, name);
+                        if (template == null) {
+                            template = new ExpenseCardTemplateEntity(categoryId, parentExpense.templateId,
+                                    name, database.expenseCardTemplateDao().getChildren(parentExpense.templateId).size());
+                            template.id = (int) database.expenseCardTemplateDao().insert(template);
+                        }
+                        List<ExpenseEntity> sameLevelParents = database.expenseDao().getByTemplateId(parentExpense.templateId);
+                        ExpenseEntity selectedChild = null;
+                        for (ExpenseEntity parent : sameLevelParents) {
+                            ExpenseEntity child = database.expenseDao().getChildByTemplate(parent.id, template.id);
+                            if (child == null) {
+                                child = new ExpenseEntity(categoryId, 0L, System.currentTimeMillis(), null);
+                                child.parentExpenseId = parent.id;
+                                child.templateId = template.id;
+                                child.title = name;
+                                child.isDraft = false;
+                                child.sortOrder = database.expenseDao().getChildren(parent.id).size();
+                                child.id = (int) database.expenseDao().insert(child);
+                            }
+                            ensureNestedInstancesForParent(child);
+                            if (parent.id == parentExpense.id) selectedChild = child;
+                        }
+                        ExpenseEntity open = selectedChild;
+                        runOnUiThread(() -> {
+                            loadExpenses();
+                            if (open != null) showExpenseDialog(open);
+                        });
+                    });
+                }).show();
     }
 
     private void addAddCardButton() {
@@ -2405,7 +2734,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
     private void reorderExpenseCards(int draggedId, int targetId, boolean insertAfter) {
         databaseExecutor.execute(() -> {
-            List<ExpenseEntity> ordered = database.expenseDao().getByCategoryId(categoryId);
+            List<ExpenseEntity> ordered = database.expenseDao().getRootByCategoryId(categoryId);
             int from = -1, to = -1;
             for (int i = 0; i < ordered.size(); i++) {
                 if (ordered.get(i).id == draggedId) from = i;
@@ -3361,20 +3690,33 @@ public class ExpensesActivity extends AppCompatActivity {
                 .setPositiveButton("Удалить", (dialog, which) -> {
 
                     databaseExecutor.execute(() -> {
-
-                        List<ExpenseAttachmentEntity> oldAttachments =
-                                database.expenseAttachmentDao().getByExpenseId(expense.id);
-                        database.expenseDao().delete(expense);
-                        for (ExpenseAttachmentEntity attachment : oldAttachments) {
-                            AttachmentStorage.delete(this, attachment.relativePath);
+                        if (expense.parentExpenseId != null) {
+                            // Вложенная карточка является частью общего шаблона уровня:
+                            // удаляем её экземпляры у всех родителей того же шаблона.
+                            List<ExpenseEntity> sameTemplate = database.expenseDao().getByTemplateId(expense.templateId);
+                            for (ExpenseEntity instance : sameTemplate) deleteExpenseTree(instance);
+                        } else {
+                            deleteExpenseTree(expense);
                         }
-
                         runOnUiThread(this::loadExpenses);
                     });
                 })
                 .show();
     }
 
+
+    /** Удаляет карточку вместе со всем её поддеревом и файлами вложений. */
+    private void deleteExpenseTree(ExpenseEntity expense) {
+        if (expense == null) return;
+        List<ExpenseEntity> children = database.expenseDao().getChildren(expense.id);
+        if (children != null) for (ExpenseEntity child : children) deleteExpenseTree(child);
+        List<ExpenseAttachmentEntity> oldAttachments =
+                database.expenseAttachmentDao().getByExpenseId(expense.id);
+        database.expenseDao().delete(expense);
+        for (ExpenseAttachmentEntity attachment : oldAttachments) {
+            AttachmentStorage.delete(this, attachment.relativePath);
+        }
+    }
 
     // ------------------------------------------------------------
     // Управление общими константами внутри вкладки «Расходы».

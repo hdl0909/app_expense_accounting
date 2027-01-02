@@ -188,6 +188,36 @@ public class DatabaseClient {
                 }
             };
 
+
+    private static final Migration MIGRATION_10_11 =
+            new Migration(10, 11) {
+                @Override
+                public void migrate(SupportSQLiteDatabase db) {
+                    db.execSQL("CREATE TABLE IF NOT EXISTS `expense_card_templates` (" +
+                            "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                            "`categoryId` INTEGER NOT NULL, " +
+                            "`parentTemplateId` INTEGER, " +
+                            "`name` TEXT, " +
+                            "`sortOrder` INTEGER NOT NULL DEFAULT 0, " +
+                            "FOREIGN KEY(`categoryId`) REFERENCES `expense_categories`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                            "FOREIGN KEY(`parentTemplateId`) REFERENCES `expense_card_templates`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)");
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_expense_card_templates_categoryId` ON `expense_card_templates` (`categoryId`)");
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_expense_card_templates_parentTemplateId` ON `expense_card_templates` (`parentTemplateId`)");
+
+                    // Для каждой существующей категории создаём корневой шаблон.
+                    db.execSQL("INSERT INTO expense_card_templates(categoryId, parentTemplateId, name, sortOrder) " +
+                            "SELECT id, NULL, 'Основная карточка', 0 FROM expense_categories");
+                    db.execSQL("ALTER TABLE expenses ADD COLUMN parentExpenseId INTEGER");
+                    db.execSQL("ALTER TABLE expenses ADD COLUMN templateId INTEGER NOT NULL DEFAULT 0");
+                    db.execSQL("UPDATE expenses SET templateId = (SELECT t.id FROM expense_card_templates t WHERE t.categoryId = expenses.categoryId AND t.parentTemplateId IS NULL ORDER BY t.id LIMIT 1)");
+                    db.execSQL("ALTER TABLE expense_field_definitions ADD COLUMN templateId INTEGER NOT NULL DEFAULT 0");
+                    db.execSQL("UPDATE expense_field_definitions SET templateId = (SELECT t.id FROM expense_card_templates t WHERE t.categoryId = expense_field_definitions.categoryId AND t.parentTemplateId IS NULL ORDER BY t.id LIMIT 1)");
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_expenses_parentExpenseId` ON `expenses` (`parentExpenseId`)");
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_expenses_templateId` ON `expenses` (`templateId`)");
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_expense_field_definitions_templateId` ON `expense_field_definitions` (`templateId`)");
+                }
+            };
+
     private DatabaseClient(Context context) {
 
         database = Room.databaseBuilder(
@@ -202,7 +232,8 @@ public class DatabaseClient {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11
                 )
                 .build();
     }

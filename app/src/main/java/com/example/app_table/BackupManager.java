@@ -29,7 +29,7 @@ import android.util.Base64;
  */
 public final class BackupManager {
 
-    private static final int BACKUP_VERSION = 4;
+    private static final int BACKUP_VERSION = 5;
     private static final int MIN_SUPPORTED_VERSION = 1;
 
     private BackupManager() {
@@ -54,6 +54,8 @@ public final class BackupManager {
                         database.metadataDao().getAllForBackup()));
                 backup.put("categories", categoriesToJson(
                         database.expenseCategoryDao().getAllForBackup()));
+                backup.put("cardTemplates", cardTemplatesToJson(
+                        database.expenseCardTemplateDao().getAllForBackup()));
                 backup.put("expenses", expensesToJson(
                         database.expenseDao().getAllForBackup()));
                 backup.put("fieldDefinitions", fieldDefinitionsToJson(
@@ -105,6 +107,9 @@ public final class BackupManager {
         List<MetadataEntity> metadata = parseMetadata(backup.getJSONArray("metadata"));
         List<ExpenseCategoryEntity> categories = parseCategories(backup.getJSONArray("categories"));
         List<ExpenseEntity> expenses = parseExpenses(backup.getJSONArray("expenses"));
+        List<ExpenseCardTemplateEntity> templates = version >= 5 && backup.has("cardTemplates")
+                ? parseCardTemplates(backup.getJSONArray("cardTemplates"))
+                : new ArrayList<>();
 
         List<ExpenseFieldDefinitionEntity> definitions =
                 version >= 2 && backup.has("fieldDefinitions")
@@ -133,6 +138,7 @@ public final class BackupManager {
             database.expenseFieldValueDao().deleteAllForBackup();
             database.expenseDao().deleteAllForBackup();
             database.expenseFieldDefinitionDao().deleteAllForBackup();
+            database.expenseCardTemplateDao().deleteAllForBackup();
             database.expenseCategoryDao().deleteAllForBackup();
             database.metadataDao().deleteAllForBackup();
             database.expenseObjectDao().deleteAllForBackup();
@@ -142,6 +148,24 @@ public final class BackupManager {
             database.expenseObjectDao().insertAllForBackup(objects);
             database.metadataDao().insertAllForBackup(metadata);
             database.expenseCategoryDao().insertAllForBackup(categories);
+            if (!templates.isEmpty()) {
+                database.expenseCardTemplateDao().insertAllForBackup(templates);
+            } else {
+                // Совместимость со старыми резервными копиями без иерархии карточек.
+                for (ExpenseCategoryEntity category : categories) {
+                    ExpenseCardTemplateEntity root = new ExpenseCardTemplateEntity(
+                            category.id, null, "Основная карточка", 0);
+                    root.id = (int) database.expenseCardTemplateDao().insert(root);
+                    for (ExpenseEntity expense : expenses) {
+                        if (expense.categoryId == category.id && expense.parentExpenseId == null) {
+                            expense.templateId = root.id;
+                        }
+                    }
+                    for (ExpenseFieldDefinitionEntity field : definitions) {
+                        if (field.categoryId == category.id) field.templateId = root.id;
+                    }
+                }
+            }
             database.expenseFieldDefinitionDao().insertAllForBackup(definitions);
             database.expenseDao().insertAllForBackup(expenses);
             database.expenseFieldValueDao().insertAllForBackup(values);
@@ -209,12 +233,30 @@ public final class BackupManager {
         return array;
     }
 
+    private static JSONArray cardTemplatesToJson(List<ExpenseCardTemplateEntity> items) throws Exception {
+        JSONArray array = new JSONArray();
+        for (ExpenseCardTemplateEntity item : items) {
+            JSONObject json = new JSONObject();
+            json.put("id", item.id);
+            json.put("categoryId", item.categoryId);
+            if (item.parentTemplateId == null) json.put("parentTemplateId", JSONObject.NULL);
+            else json.put("parentTemplateId", item.parentTemplateId);
+            putNullable(json, "name", item.name);
+            json.put("sortOrder", item.sortOrder);
+            array.put(json);
+        }
+        return array;
+    }
+
     private static JSONArray expensesToJson(List<ExpenseEntity> items) throws Exception {
         JSONArray array = new JSONArray();
         for (ExpenseEntity item : items) {
             JSONObject json = new JSONObject();
             json.put("id", item.id);
             json.put("categoryId", item.categoryId);
+            if (item.parentExpenseId == null) json.put("parentExpenseId", JSONObject.NULL);
+            else json.put("parentExpenseId", item.parentExpenseId);
+            json.put("templateId", item.templateId);
             json.put("amount", item.amount);
             json.put("date", item.date);
             putNullable(json, "description", item.description);
@@ -233,6 +275,7 @@ public final class BackupManager {
             JSONObject json = new JSONObject();
             json.put("id", item.id);
             json.put("categoryId", item.categoryId);
+            json.put("templateId", item.templateId);
             putNullable(json, "name", item.name);
             putNullable(json, "fieldKey", item.fieldKey);
             putNullable(json, "fieldType", item.fieldType);
@@ -318,6 +361,20 @@ public final class BackupManager {
         return result;
     }
 
+    private static List<ExpenseCardTemplateEntity> parseCardTemplates(JSONArray array) throws Exception {
+        List<ExpenseCardTemplateEntity> result = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.getJSONObject(i);
+            Integer parentId = item.isNull("parentTemplateId") ? null : item.optInt("parentTemplateId");
+            ExpenseCardTemplateEntity entity = new ExpenseCardTemplateEntity(
+                    item.getInt("categoryId"), parentId, nullableString(item, "name"),
+                    item.optInt("sortOrder", 0));
+            entity.id = item.getInt("id");
+            result.add(entity);
+        }
+        return result;
+    }
+
     private static List<ExpenseEntity> parseExpenses(JSONArray array) throws Exception {
         List<ExpenseEntity> result = new ArrayList<>();
         for (int i = 0; i < array.length(); i++) {
@@ -327,6 +384,8 @@ public final class BackupManager {
                     item.getLong("amount"),
                     item.getLong("date"),
                     nullableString(item, "description"));
+            entity.parentExpenseId = item.isNull("parentExpenseId") ? null : item.optInt("parentExpenseId");
+            entity.templateId = item.optInt("templateId", 0);
             entity.title = nullableString(item, "title");
             entity.isDraft = item.optBoolean("isDraft", false);
             entity.sortOrder = item.optInt("sortOrder", 0);
@@ -350,6 +409,7 @@ public final class BackupManager {
                     item.optBoolean("isRequired", false),
                     item.optInt("sortOrder", 0));
             entity.id = item.getInt("id");
+            entity.templateId = item.optInt("templateId", 0);
             entity.isActive = item.optBoolean("isActive", true);
             result.add(entity);
         }

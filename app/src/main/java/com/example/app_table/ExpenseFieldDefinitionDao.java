@@ -12,6 +12,12 @@ import java.util.List;
 @Dao
 public interface ExpenseFieldDefinitionDao {
 
+    @Query("SELECT * FROM expense_field_definitions WHERE templateId = :templateId AND isActive = 1 ORDER BY sortOrder ASC, id ASC")
+    List<ExpenseFieldDefinitionEntity> getByTemplateId(int templateId);
+
+    @Query("SELECT * FROM expense_field_definitions WHERE categoryId = :categoryId AND templateId = :templateId AND isActive = 1 ORDER BY sortOrder ASC, id ASC")
+    List<ExpenseFieldDefinitionEntity> getByTemplateIdAndCategoryId(int templateId, int categoryId);
+
     @Query(
             "SELECT * FROM expense_field_definitions " +
                     "WHERE categoryId = :categoryId AND isActive = 1 " +
@@ -32,6 +38,9 @@ public interface ExpenseFieldDefinitionDao {
 
     @Update
     void update(ExpenseFieldDefinitionEntity field);
+
+    @Delete
+    void delete(ExpenseFieldDefinitionEntity field);
 
     @Query("UPDATE expense_field_definitions SET isActive = 0 WHERE id = :fieldId")
     void deactivate(int fieldId);

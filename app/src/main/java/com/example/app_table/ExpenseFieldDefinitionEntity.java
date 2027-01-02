@@ -16,6 +16,7 @@ import androidx.room.PrimaryKey;
         ),
         indices = {
                 @Index("categoryId"),
+                @Index("templateId"),
                 @Index(
                         value = {"categoryId", "fieldKey"},
                         unique = true
@@ -28,6 +29,10 @@ public class ExpenseFieldDefinitionEntity {
     public int id;
 
     public int categoryId;
+
+    /** Шаблон уровня, которому принадлежит поле. */
+    @ColumnInfo(defaultValue = "0")
+    public int templateId;
 
     public String name;
 
@@ -60,6 +65,7 @@ public class ExpenseFieldDefinitionEntity {
             int sortOrder
     ) {
         this.categoryId = categoryId;
+        this.templateId = 0;
         this.name = name;
         this.fieldKey = fieldKey;
         this.fieldType = fieldType;
