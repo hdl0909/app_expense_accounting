@@ -39,6 +39,9 @@ public class ExpenseFieldDefinitionEntity {
     // Например: кг, шт., кВт·ч, литры
     public String unit;
 
+    // Допустимые значения для поля типа CATEGORY, разделённые переводом строки.
+    public String options;
+
     public boolean isRequired;
 
     // Неактивные поля скрыты из новых форм, но их старые значения сохраняются.

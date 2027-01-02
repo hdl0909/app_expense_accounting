@@ -21,25 +21,22 @@ public class ExpenseEntity {
     public int id;
 
     public int categoryId;
-
-    // Сумма в копейках
     public long amount;
-
-    // Дата и время в миллисекундах Unix
     public long date;
-
-    // Необязательное описание
     public String description;
 
-    public ExpenseEntity(
-            int categoryId,
-            long amount,
-            long date,
-            String description
-    ) {
+    // Название карточки, признак незавершённого черновика и ручной порядок.
+    public String title;
+    public boolean isDraft;
+    public int sortOrder;
+
+    public ExpenseEntity(int categoryId, long amount, long date, String description) {
         this.categoryId = categoryId;
         this.amount = amount;
         this.date = date;
         this.description = description;
+        this.title = null;
+        this.isDraft = false;
+        this.sortOrder = 0;
     }
 }

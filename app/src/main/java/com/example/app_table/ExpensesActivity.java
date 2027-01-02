@@ -19,6 +19,11 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.view.DragEvent;
 import android.text.InputType;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -77,6 +82,7 @@ public class ExpensesActivity extends AppCompatActivity {
 
     private AppDatabase database;
     private ExecutorService databaseExecutor;
+    private final Handler autoSaveHandler = new Handler(Looper.getMainLooper());
 
     private List<ExpenseEntity> expenses = new ArrayList<>();
     private final Map<Integer, List<String>> expenseValuesForDisplay = new HashMap<>();
@@ -278,8 +284,10 @@ public class ExpensesActivity extends AppCompatActivity {
 
     private static class FieldInput {
         ExpenseFieldDefinitionEntity definition;
+        int expenseId;
         EditText input;
         Button dateButton;
+        Spinner categorySpinner;
         Calendar selectedDate;
         TextView formulaResultView;
         TextView headingLabel;
@@ -287,6 +295,7 @@ public class ExpensesActivity extends AppCompatActivity {
         PopupWindow autocompletePopup;
         String formulaExpression;
         String calculatedValue;
+        Runnable onChanged;
     }
 
     // Форма расхода состоит только из пользовательских полей категории.
@@ -296,19 +305,36 @@ public class ExpensesActivity extends AppCompatActivity {
             List<ExpenseFieldDefinitionEntity> definitions =
                     database.expenseFieldDefinitionDao().getByCategoryId(categoryId);
             List<ExpenseFieldValueEntity> oldValues;
+            ExpenseEntity expenseForDialog = existingExpense;
             if (editing) {
                 oldValues = database.expenseFieldValueDao().getByExpenseId(existingExpense.id);
             } else {
-                // Для новой карточки переносим только формулы из последней карточки
-                // этой категории. Обычные значения намеренно не копируются.
+                // Сразу создаём черновик в Room: незавершённый ввод не потеряется
+                // при случайном закрытии приложения или диалога.
                 oldValues = getFormulaTemplatesFromPreviousExpense();
+                ExpenseEntity draft = new ExpenseEntity(categoryId, 0L, System.currentTimeMillis(), null);
+                draft.title = "";
+                draft.isDraft = true;
+                long draftId = database.expenseDao().insert(draft);
+                draft.id = (int) draftId;
+                expenseForDialog = draft;
+                if (!oldValues.isEmpty()) {
+                    List<ExpenseFieldValueEntity> draftFormulas = new ArrayList<>();
+                    for (ExpenseFieldValueEntity value : oldValues) {
+                        draftFormulas.add(new ExpenseFieldValueEntity(draft.id,
+                                value.fieldDefinitionId, value.value,
+                                value.formulaExpression, value.calculatedValue));
+                    }
+                    database.expenseFieldValueDao().insertAll(draftFormulas);
+                }
             }
             Map<Integer, ExpenseFieldValueEntity> values = new HashMap<>();
             for (ExpenseFieldValueEntity value : oldValues) {
                 values.put(value.fieldDefinitionId, value);
             }
             List<ConstantEntity> constants = database.constantDao().getAll();
-            runOnUiThread(() -> buildExpenseDialog(existingExpense, definitions, values, constants));
+            ExpenseEntity finalExpenseForDialog = expenseForDialog;
+            runOnUiThread(() -> buildExpenseDialog(finalExpenseForDialog, definitions, values, constants));
         });
     }
 
@@ -359,6 +385,13 @@ public class ExpensesActivity extends AppCompatActivity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(20), dp(8), dp(20), dp(8));
 
+        EditText cardTitleInput = new EditText(this);
+        cardTitleInput.setSingleLine(true);
+        cardTitleInput.setHint("Название карточки");
+        cardTitleInput.setText(existingExpense.title == null ? "" : existingExpense.title);
+        cardTitleInput.setTextSize(15);
+        content.addView(cardTitleInput);
+
         ScrollView scroll = new ScrollView(this);
         LinearLayout fieldsContainer = new LinearLayout(this);
         fieldsContainer.setOrientation(LinearLayout.VERTICAL);
@@ -371,7 +404,7 @@ public class ExpensesActivity extends AppCompatActivity {
         if (definitions != null && !definitions.isEmpty()) {
             for (ExpenseFieldDefinitionEntity definition : definitions) {
                 addFieldInput(fieldsContainer, fieldInputs, definition,
-                        oldValues.get(definition.id), constants);
+                        oldValues.get(definition.id), constants, editing ? existingExpense.id : 0);
             }
         }
 
@@ -405,17 +438,48 @@ public class ExpensesActivity extends AppCompatActivity {
         content.addView(addFieldButton);
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(editing ? "Редактировать запись" : "Новый расход")
+                .setTitle(existingExpense.isDraft ? "Новая карточка" : "Редактировать карточку")
                 .setView(content)
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Сохранить", null)
                 .create();
 
         addFieldButton.setOnClickListener(v -> showCreateFieldDialog(definitions,
-                fieldsContainer, fieldInputs, constants));
+                fieldsContainer, fieldInputs, constants, existingExpense.id));
+
+        // Автосохранение черновика и редактируемой карточки с небольшой задержкой.
+        Runnable[] autoSaveTask = new Runnable[1];
+        boolean[] completedSave = new boolean[]{false};
+        Runnable scheduleAutoSave = () -> {
+            if (autoSaveTask[0] != null) autoSaveHandler.removeCallbacks(autoSaveTask[0]);
+            autoSaveTask[0] = () -> persistExpenseDraft(existingExpense.id,
+                    cardTitleInput.getText().toString(), commentInput.getText().toString(), fieldInputs);
+            autoSaveHandler.postDelayed(autoSaveTask[0], 450);
+        };
+        TextWatcher autoSaveWatcher = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { scheduleAutoSave.run(); }
+            @Override public void afterTextChanged(Editable e) { }
+        };
+        cardTitleInput.addTextChangedListener(autoSaveWatcher);
+        commentInput.addTextChangedListener(autoSaveWatcher);
+        for (FieldInput field : fieldInputs) {
+            field.onChanged = scheduleAutoSave;
+            if (field.input != null) field.input.addTextChangedListener(autoSaveWatcher);
+            if (field.categorySpinner != null) field.categorySpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { scheduleAutoSave.run(); }
+                @Override public void onNothingSelected(AdapterView<?> parent) { scheduleAutoSave.run(); }
+            });
+        }
 
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
+                    String cardTitle = cardTitleInput.getText().toString().trim();
+                    if (cardTitle.isEmpty()) {
+                        cardTitleInput.setError("Введите название карточки");
+                        cardTitleInput.requestFocus();
+                        return;
+                    }
                     List<ExpenseFieldValueEntity> valuesToSave = new ArrayList<>();
                     Map<String, String> resolvedValues = buildFormulaVariables(fieldInputs, constants, null);
                     for (FieldInput field : fieldInputs) {
@@ -426,6 +490,12 @@ public class ExpensesActivity extends AppCompatActivity {
                             value = field.selectedDate == null ? ""
                                     : new SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
                                     .format(field.selectedDate.getTime());
+                        } else if ("CATEGORY".equals(field.definition.fieldType)) {
+                            int selected = field.categorySpinner == null ? 0
+                                    : field.categorySpinner.getSelectedItemPosition();
+                            List<String> options = parseCategoryOptions(field.definition.options);
+                            value = selected <= 0 || selected > options.size()
+                                    ? "" : options.get(selected - 1);
                         } else {
                             value = field.input.getText().toString().trim();
                             if (value.startsWith("=")) {
@@ -459,8 +529,12 @@ public class ExpensesActivity extends AppCompatActivity {
                             : new ExpenseEntity(categoryId, 0L, System.currentTimeMillis(), null);
                     expense.amount = 0L;
                     expense.date = System.currentTimeMillis();
+                    expense.title = cardTitle;
+                    expense.isDraft = false;
                     String comment = commentInput.getText().toString().trim();
                     expense.description = comment.isEmpty() ? null : comment;
+                    completedSave[0] = true;
+                    if (autoSaveTask[0] != null) autoSaveHandler.removeCallbacks(autoSaveTask[0]);
                     databaseExecutor.execute(() -> {
                         int expenseId;
                         if (editing) {
@@ -477,6 +551,15 @@ public class ExpensesActivity extends AppCompatActivity {
                                     value.formulaExpression, value.calculatedValue));
                         }
                         if (!finalValues.isEmpty()) database.expenseFieldValueDao().insertAll(finalValues);
+                        // Формула поля общая для категории: синхронизируем её с другими карточками.
+                        for (ExpenseFieldValueEntity savedValue : finalValues) {
+                            if (savedValue.formulaExpression != null
+                                    && !savedValue.formulaExpression.trim().isEmpty()) {
+                                FormulaRecalculator.synchronizeFormulaAcrossCategory(
+                                        database, categoryId, savedValue.fieldDefinitionId,
+                                        savedValue.formulaExpression);
+                            }
+                        }
                         FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(() -> {
                             dialog.dismiss();
@@ -484,13 +567,93 @@ public class ExpensesActivity extends AppCompatActivity {
                         });
                     });
                 }));
+        dialog.setOnDismissListener(ignored -> {
+            if (autoSaveTask[0] != null) autoSaveHandler.removeCallbacks(autoSaveTask[0]);
+            if (!completedSave[0]) {
+                persistExpenseDraft(existingExpense.id, cardTitleInput.getText().toString(),
+                        commentInput.getText().toString(), fieldInputs);
+                databaseExecutor.execute(() -> runOnUiThread(this::loadExpenses));
+            }
+        });
         dialog.show();
+    }
+
+    private void persistExpenseDraft(int expenseId, String title, String comment,
+                                     List<FieldInput> fieldInputs) {
+        // Снимок UI формируется на главном потоке, запись в Room — в databaseExecutor.
+        List<ExpenseFieldValueEntity> snapshot = new ArrayList<>();
+        for (FieldInput field : fieldInputs) {
+            String value = "";
+            String formula = null;
+            String calculated = null;
+            if ("DATE".equals(field.definition.fieldType)) {
+                if (field.selectedDate != null) value = new SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(field.selectedDate.getTime());
+            } else if ("CATEGORY".equals(field.definition.fieldType)) {
+                List<String> options = parseCategoryOptions(field.definition.options);
+                int selected = field.categorySpinner == null ? 0 : field.categorySpinner.getSelectedItemPosition();
+                if (selected > 0 && selected <= options.size()) value = options.get(selected - 1);
+            } else if (field.input != null) {
+                value = field.input.getText().toString().trim();
+                if (value.startsWith("=")) {
+                    formula = value;
+                    calculated = field.calculatedValue;
+                }
+            }
+            if (!value.isEmpty()) snapshot.add(new ExpenseFieldValueEntity(
+                    expenseId, field.definition.id, value, formula, calculated));
+        }
+        String safeTitle = title == null ? "" : title.trim();
+        String safeComment = comment == null || comment.trim().isEmpty() ? null : comment.trim();
+        databaseExecutor.execute(() -> {
+            ExpenseEntity entity = database.expenseDao().getById(expenseId);
+            if (entity == null) return;
+            entity.title = safeTitle;
+            entity.description = safeComment;
+            database.expenseDao().update(entity);
+            database.expenseFieldValueDao().deleteByExpenseId(expenseId);
+            if (!snapshot.isEmpty()) database.expenseFieldValueDao().insertAll(snapshot);
+        });
+    }
+
+    private void showRenameExpenseDialog(ExpenseEntity expense) {
+        LinearLayout dialogContent = new LinearLayout(this);
+        dialogContent.setOrientation(LinearLayout.VERTICAL);
+        // Поле выравнивается по содержимому диалога; слева немного меньше отступ.
+        dialogContent.setPadding(dp(16), dp(8), dp(24), 0);
+
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Введите название");
+        input.setText(expense.title == null ? "" : expense.title);
+        input.setSelection(input.length());
+        LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        inputParams.topMargin = dp(4);
+        dialogContent.addView(input, inputParams);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Переименовать карточку")
+                .setView(dialogContent)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сохранить", (dialog, which) -> {
+                    String newTitle = input.getText().toString().trim();
+                    if (newTitle.isEmpty()) {
+                        Toast.makeText(this, "Название не может быть пустым", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    databaseExecutor.execute(() -> {
+                        ExpenseEntity fresh = database.expenseDao().getById(expense.id);
+                        if (fresh != null) { fresh.title = newTitle; database.expenseDao().update(fresh); }
+                        runOnUiThread(this::loadExpenses);
+                    });
+                }).show();
     }
 
     private void addFieldInput(LinearLayout container, List<FieldInput> inputs,
                                ExpenseFieldDefinitionEntity definition,
                                ExpenseFieldValueEntity savedValue,
-                               List<ConstantEntity> constants) {
+                               List<ConstantEntity> constants,
+                               int expenseId) {
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
         block.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -498,6 +661,11 @@ public class ExpensesActivity extends AppCompatActivity {
         bg.setColor(Color.rgb(247, 249, 252));
         bg.setCornerRadius(dp(10));
         block.setBackground(bg);
+        View fieldInsertBefore = new View(this);
+        fieldInsertBefore.setBackgroundColor(colorAccent);
+        fieldInsertBefore.setVisibility(View.GONE);
+        block.addView(fieldInsertBefore, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(3)));
         LinearLayout.LayoutParams blockParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         blockParams.bottomMargin = dp(8);
@@ -505,6 +673,13 @@ public class ExpensesActivity extends AppCompatActivity {
 
         LinearLayout heading = new LinearLayout(this);
         heading.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView dragHandle = new TextView(this);
+        dragHandle.setText("⠿");
+        dragHandle.setTextSize(20);
+        dragHandle.setTextColor(colorSecondary);
+        dragHandle.setGravity(android.view.Gravity.CENTER);
+        dragHandle.setContentDescription("Удерживайте, чтобы переместить поле");
+        heading.addView(dragHandle, new LinearLayout.LayoutParams(dp(30), dp(34)));
         TextView label = new TextView(this);
         boolean isDateField = "DATE".equals(definition.fieldType);
         label.setText(definition.name + (isDateField || definition.unit == null || definition.unit.trim().isEmpty()
@@ -542,8 +717,9 @@ public class ExpensesActivity extends AppCompatActivity {
 
         FieldInput field = new FieldInput();
         field.definition = definition;
+        field.expenseId = expenseId;
         field.headingLabel = label;
-        editField.setOnClickListener(v -> showEditFieldDialog(definition, label, inputs));
+        editField.setOnClickListener(v -> showEditFieldDialog(definition, label, inputs, expenseId));
         if ("DATE".equals(definition.fieldType)) {
             Button date = new Button(this);
             date.setAllCaps(false);
@@ -582,6 +758,7 @@ public class ExpensesActivity extends AppCompatActivity {
                             chosen.set(Calendar.MILLISECOND, 0);
                             field.selectedDate = chosen;
                             date.setText(dateFormat.format(chosen.getTime()));
+                            if (field.onChanged != null) field.onChanged.run();
                         },
                         initial.get(Calendar.YEAR),
                         initial.get(Calendar.MONTH),
@@ -591,10 +768,30 @@ public class ExpensesActivity extends AppCompatActivity {
                         (picker, which) -> {
                             field.selectedDate = null;
                             date.setText("Выбрать дату (необязательно)");
+                            if (field.onChanged != null) field.onChanged.run();
                         });
                 datePickerDialog.show();
             });
             block.addView(date);
+        } else if ("CATEGORY".equals(definition.fieldType)) {
+            Spinner categorySpinner = new Spinner(this);
+            List<String> options = parseCategoryOptions(definition.options);
+            List<String> labels = new ArrayList<>();
+            labels.add("Выберите категорию");
+            labels.addAll(options);
+            ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item, labels);
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            categorySpinner.setAdapter(adapter);
+            String saved = savedValue == null ? null : savedValue.value;
+            int selected = 0;
+            if (saved != null) {
+                int index = options.indexOf(saved);
+                if (index >= 0) selected = index + 1;
+            }
+            categorySpinner.setSelection(selected);
+            field.categorySpinner = categorySpinner;
+            block.addView(categorySpinner);
         } else {
             EditText input = new EditText(this);
             input.setSingleLine(true);
@@ -701,7 +898,74 @@ public class ExpensesActivity extends AppCompatActivity {
                 return false;
             });
         }
+        View fieldInsertAfter = new View(this);
+        fieldInsertAfter.setBackgroundColor(colorAccent);
+        fieldInsertAfter.setVisibility(View.GONE);
+        block.addView(fieldInsertAfter, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(3)));
         inputs.add(field);
+
+        // Перетаскивание запускается с явной ручки, чтобы жест не конфликтовал с полями ввода.
+        View.OnLongClickListener startFieldDrag = v -> {
+            ClipData dragData = ClipData.newPlainText(
+                    "expenseFieldDefinitionId", String.valueOf(definition.id));
+            Toast.makeText(this, "Перетащите поле к нужному месту. Подсветка покажет позицию вставки.",
+                    Toast.LENGTH_SHORT).show();
+            if (android.os.Build.VERSION.SDK_INT >= 24) {
+                block.startDragAndDrop(dragData, new View.DragShadowBuilder(block), definition.id, 0);
+            } else {
+                block.startDrag(dragData, new View.DragShadowBuilder(block), definition.id, 0);
+            }
+            return true;
+        };
+        // Перемещение поля можно начать удержанием всей верхней плашки,
+        // включая область значка и названия (кнопки «Изменить» и «Удалить» сохраняют свои действия).
+        heading.setOnLongClickListener(startFieldDrag);
+        dragHandle.setOnLongClickListener(startFieldDrag);
+        label.setOnLongClickListener(startFieldDrag);
+        final GradientDrawable[] normalFieldBackground = {bg};
+        View.OnDragListener fieldDropListener = (target, event) -> {
+            int action = event.getAction();
+            if (action == DragEvent.ACTION_DRAG_STARTED) {
+                return event.getClipDescription() != null
+                        && "expenseFieldDefinitionId".contentEquals(event.getClipDescription().getLabel());
+            }
+            if (action == DragEvent.ACTION_DRAG_ENTERED || action == DragEvent.ACTION_DRAG_LOCATION) {
+                autoScrollDuringDrag(target, event);
+                boolean insertAfter = getDragYInView(target, block, event) >= block.getHeight() / 2f;
+                fieldInsertBefore.setVisibility(insertAfter ? View.GONE : View.VISIBLE);
+                fieldInsertAfter.setVisibility(insertAfter ? View.VISIBLE : View.GONE);
+                dragHandle.setText("⠿");
+                return true;
+            }
+            if (action == DragEvent.ACTION_DRAG_EXITED || action == DragEvent.ACTION_DRAG_ENDED) {
+                fieldInsertBefore.setVisibility(View.GONE);
+                fieldInsertAfter.setVisibility(View.GONE);
+                fieldInsertBefore.setVisibility(View.GONE);
+                fieldInsertAfter.setVisibility(View.GONE);
+                block.setBackground(normalFieldBackground[0]);
+                block.setElevation(0);
+                dragHandle.setText("⠿");
+                return true;
+            }
+            if (action == DragEvent.ACTION_DROP) {
+                int draggedFieldId = -1;
+                try {
+                    draggedFieldId = Integer.parseInt(event.getClipData().getItemAt(0).getText().toString());
+                } catch (Exception ignored) { }
+                boolean insertAfter = getDragYInView(target, block, event) >= block.getHeight() / 2f;
+                if (draggedFieldId > 0 && draggedFieldId != definition.id) {
+                    reorderExpenseFields(container, inputs, draggedFieldId, definition.id, insertAfter);
+                }
+                block.setBackground(normalFieldBackground[0]);
+                block.setElevation(0);
+                dragHandle.setText("⠿");
+                return true;
+            }
+            return true;
+        };
+        setDragListenerRecursively(block, fieldDropListener);
+
         remove.setOnClickListener(v -> new AlertDialog.Builder(this)
                 .setTitle("Удалить поле из формы?")
                 .setMessage("Это поле является общим для всей категории. Если удалить его, оно исчезнет во всех карточках этой категории, а также перестанет отображаться в фильтрах и формулах. Удалить поле?")
@@ -716,6 +980,92 @@ public class ExpensesActivity extends AppCompatActivity {
                         });
                     });
                 }).show());
+    }
+
+    /**
+     * Прокручивает ближайший ScrollView во время drag-and-drop, когда указатель
+     * подходит к верхнему или нижнему краю видимой области.
+     * Работает отдельно для списка карточек и для списка полей в диалоге.
+     */
+    private void autoScrollDuringDrag(View eventTarget, DragEvent event) {
+        View current = eventTarget;
+        ScrollView scrollView = null;
+        while (current != null) {
+            if (current instanceof ScrollView) {
+                scrollView = (ScrollView) current;
+                break;
+            }
+            android.view.ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        if (scrollView == null || scrollView.getHeight() <= 0) return;
+
+        int[] scrollLocation = new int[2];
+        int[] targetLocation = new int[2];
+        scrollView.getLocationOnScreen(scrollLocation);
+        eventTarget.getLocationOnScreen(targetLocation);
+        float pointerScreenY = targetLocation[1] + event.getY();
+        float top = scrollLocation[1];
+        float bottom = top + scrollView.getHeight();
+        int edge = dp(64);
+        int step = dp(18);
+
+        if (pointerScreenY < top + edge && scrollView.canScrollVertically(-1)) {
+            float distance = top + edge - pointerScreenY;
+            scrollView.scrollBy(0, -Math.max(dp(6), Math.min(step, (int) (distance / 2f))));
+        } else if (pointerScreenY > bottom - edge && scrollView.canScrollVertically(1)) {
+            float distance = pointerScreenY - (bottom - edge);
+            scrollView.scrollBy(0, Math.max(dp(6), Math.min(step, (int) (distance / 2f))));
+        }
+    }
+
+    private float getDragYInView(View eventTarget, View destination, DragEvent event) {
+        int[] targetLocation = new int[2];
+        int[] destinationLocation = new int[2];
+        eventTarget.getLocationOnScreen(targetLocation);
+        destination.getLocationOnScreen(destinationLocation);
+        return event.getY() + targetLocation[1] - destinationLocation[1];
+    }
+
+    private void setDragListenerRecursively(View view, View.OnDragListener listener) {
+        view.setOnDragListener(listener);
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                setDragListenerRecursively(group.getChildAt(i), listener);
+            }
+        }
+    }
+
+    private void reorderExpenseFields(LinearLayout container, List<FieldInput> inputs,
+                                      int draggedFieldId, int targetFieldId, boolean insertAfter) {
+        int from = -1;
+        int to = -1;
+        for (int i = 0; i < inputs.size(); i++) {
+            int id = inputs.get(i).definition.id;
+            if (id == draggedFieldId) from = i;
+            if (id == targetFieldId) to = i;
+        }
+        if (from < 0 || to < 0 || from == to
+                || container.getChildCount() != inputs.size()) return;
+
+        FieldInput moving = inputs.remove(from);
+        View movingView = container.getChildAt(from);
+        container.removeViewAt(from);
+        if (from < to) to--;
+        int insertionIndex = Math.max(0, Math.min(inputs.size(), to + (insertAfter ? 1 : 0)));
+        inputs.add(insertionIndex, moving);
+        container.addView(movingView, insertionIndex);
+
+        for (int i = 0; i < inputs.size(); i++) {
+            inputs.get(i).definition.sortOrder = i;
+        }
+        databaseExecutor.execute(() -> {
+            for (FieldInput item : inputs) {
+                database.expenseFieldDefinitionDao().update(item.definition);
+            }
+        });
+        Toast.makeText(this, "Порядок полей изменён", Toast.LENGTH_SHORT).show();
     }
 
     private void attachFormulaAutocomplete(EditText input, FieldInput currentField,
@@ -825,7 +1175,7 @@ public class ExpensesActivity extends AppCompatActivity {
     }
 
     private void showEditFieldDialog(ExpenseFieldDefinitionEntity definition, TextView headingLabel,
-                                     List<FieldInput> inputs) {
+                                     List<FieldInput> inputs, int expenseId) {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), 0);
@@ -836,11 +1186,12 @@ public class ExpensesActivity extends AppCompatActivity {
         form.addView(nameInput);
 
         Spinner typeSpinner = new Spinner(this);
-        String[] typeLabels = {"Текст", "Число", "Дата"};
+        String[] typeLabels = {"Текст", "Число", "Дата", "Категориальный"};
         typeSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, typeLabels));
         int selectedType = "NUMBER".equals(definition.fieldType) ? 1
-                : "DATE".equals(definition.fieldType) ? 2 : 0;
+                : "DATE".equals(definition.fieldType) ? 2
+                : "CATEGORY".equals(definition.fieldType) ? 3 : 0;
         typeSpinner.setSelection(selectedType);
         form.addView(typeSpinner);
 
@@ -848,14 +1199,34 @@ public class ExpensesActivity extends AppCompatActivity {
         unitInput.setHint("Единица измерения (необязательно)");
         unitInput.setText(definition.unit == null ? "" : definition.unit);
         form.addView(unitInput);
+
+        LinearLayout optionsEditor = new LinearLayout(this);
+        optionsEditor.setOrientation(LinearLayout.VERTICAL);
+        optionsEditor.setPadding(0, dp(4), 0, dp(4));
+        form.addView(optionsEditor);
+        List<EditText> optionInputs = new ArrayList<>();
+        Button addOptionButton = new Button(this);
+        addOptionButton.setText("+ Добавить значение");
+        addOptionButton.setAllCaps(false);
+        addOptionButton.setTextColor(colorAccent);
+        addOptionButton.setOnClickListener(v -> addCategoryOptionRow(optionsEditor, optionInputs, ""));
+        optionsEditor.addView(addOptionButton);
+        for (String option : parseCategoryOptions(definition.options)) {
+            addCategoryOptionRow(optionsEditor, optionInputs, option);
+        }
+
+        Runnable updateTypeVisibility = () -> {
+            int position = typeSpinner.getSelectedItemPosition();
+            unitInput.setVisibility(position == 0 || position == 2 ? View.GONE : View.VISIBLE);
+            optionsEditor.setVisibility(position == 3 ? View.VISIBLE : View.GONE);
+            if (position == 0 || position == 2) unitInput.setText("");
+        };
         typeSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view,
-                                                 int position, long id) {
-                unitInput.setVisibility(position == 2 ? View.GONE : View.VISIBLE);
-                if (position == 2) unitInput.setText("");
-            }
+                                                 int position, long id) { updateTypeVisibility.run(); }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         });
+        updateTypeVisibility.run();
 
         AlertDialog editDialog = new AlertDialog.Builder(this)
                 .setTitle("Редактировать поле")
@@ -870,30 +1241,125 @@ public class ExpensesActivity extends AppCompatActivity {
                         nameInput.setError("Введите название");
                         return;
                     }
+                    int typePosition = typeSpinner.getSelectedItemPosition();
+                    String newType = typePosition == 1 ? "NUMBER"
+                            : typePosition == 2 ? "DATE"
+                            : typePosition == 3 ? "CATEGORY" : "TEXT";
+                    String options = collectCategoryOptions(optionInputs);
+                    if ("CATEGORY".equals(newType) && options.isEmpty()) {
+                        Toast.makeText(this, "Добавьте хотя бы одно значение", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String oldName = definition.name;
                     String oldType = definition.fieldType;
                     definition.name = newName;
-                    int typePosition = typeSpinner.getSelectedItemPosition();
-                    definition.fieldType = typePosition == 1 ? "NUMBER"
-                            : typePosition == 2 ? "DATE" : "TEXT";
+                    definition.fieldType = newType;
                     String unit = unitInput.getText().toString().trim();
-                    definition.unit = "DATE".equals(definition.fieldType) || unit.isEmpty() ? null : unit;
+                    definition.unit = ("DATE".equals(newType) || "TEXT".equals(newType)
+                            || unit.isEmpty()) ? null : unit;
+                    definition.options = "CATEGORY".equals(newType) ? options : null;
                     databaseExecutor.execute(() -> {
                         database.expenseFieldDefinitionDao().update(definition);
+                        if (oldName != null && !oldName.equals(newName)) {
+                            FormulaRecalculator.renameFieldReferences(database, categoryId,
+                                    oldName, newName);
+                        }
                         FormulaRecalculator.recalculateAll(database);
+                        Map<Integer, ExpenseFieldValueEntity> refreshedCurrentValues = new HashMap<>();
+                        if (expenseId > 0) {
+                            for (ExpenseFieldValueEntity value : database.expenseFieldValueDao()
+                                    .getByExpenseId(expenseId)) {
+                                refreshedCurrentValues.put(value.fieldDefinitionId, value);
+                            }
+                        }
                         runOnUiThread(() -> {
                             headingLabel.setText(definition.name + ("DATE".equals(definition.fieldType)
                                     || definition.unit == null || definition.unit.trim().isEmpty()
                                     ? "" : " (" + definition.unit + ")"));
+                            // Обновляем формулы в уже открытой форме, не требуя закрывать карточку.
+                            for (FieldInput currentInput : inputs) {
+                                ExpenseFieldValueEntity refreshed = refreshedCurrentValues.get(
+                                        currentInput.definition.id);
+                                if (refreshed != null && refreshed.formulaExpression != null
+                                        && currentInput.input != null) {
+                                    currentInput.formulaExpression = refreshed.formulaExpression;
+                                    currentInput.calculatedValue = refreshed.calculatedValue;
+                                    currentInput.input.setText(refreshed.formulaExpression);
+                                    currentInput.input.setSelection(currentInput.input.length());
+                                    if (currentInput.formulaResultView != null) {
+                                        currentInput.formulaResultView.setText("Результат: "
+                                                + (refreshed.calculatedValue == null ? "—" : refreshed.calculatedValue));
+                                        currentInput.formulaResultView.setVisibility(View.VISIBLE);
+                                    }
+                                }
+                            }
                             if (!oldType.equals(definition.fieldType)) {
                                 Toast.makeText(this,
-                                        "Тип поля сохранён. Новый тип будет применён при следующем открытии формы расхода.",
+                                        "Тип поля изменён. Новый элемент ввода появится при следующем открытии карточки.",
                                         Toast.LENGTH_LONG).show();
                             }
                             editDialog.dismiss();
+                            loadExpenses();
                         });
                     });
                 }));
         editDialog.show();
+    }
+
+    /** Добавляет редактируемую строку допустимого значения категориального поля. */
+    private void addCategoryOptionRow(LinearLayout container, List<EditText> inputs, String value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        EditText optionInput = new EditText(this);
+        optionInput.setSingleLine(true);
+        optionInput.setTextSize(14);
+        optionInput.setHint("Значение категории");
+        optionInput.setText(value == null ? "" : value);
+        row.addView(optionInput, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button deleteButton = new Button(this);
+        deleteButton.setText("Удалить");
+        deleteButton.setAllCaps(false);
+        deleteButton.setTextSize(11);
+        deleteButton.setTextColor(colorDanger);
+        deleteButton.setOnClickListener(v -> {
+            inputs.remove(optionInput);
+            container.removeView(row);
+        });
+        row.addView(deleteButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)));
+        int insertIndex = Math.max(0, container.getChildCount() - 1);
+        container.addView(row, insertIndex);
+        inputs.add(optionInput);
+    }
+
+    /** Собирает значения из редактора, убирает пустые и дубликаты. */
+    private String collectCategoryOptions(List<EditText> inputs) {
+        List<String> values = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (EditText input : inputs) {
+            String value = input.getText().toString().trim();
+            if (!value.isEmpty() && seen.add(value.toLowerCase(Locale.ROOT))) {
+                values.add(value);
+            }
+        }
+        return android.text.TextUtils.join("\n", values);
+    }
+
+    private List<String> parseCategoryOptions(String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null) return result;
+        Set<String> seen = new HashSet<>();
+        for (String line : raw.split("\\r?\\n")) {
+            String option = line.trim();
+            if (!option.isEmpty() && seen.add(option.toLowerCase(Locale.ROOT))) result.add(option);
+        }
+        return result;
+    }
+
+    private String normalizeCategoryOptions(String raw) {
+        return android.text.TextUtils.join("\n", parseCategoryOptions(raw));
     }
 
     private String normalizeReference(String name) {
@@ -927,7 +1393,8 @@ public class ExpensesActivity extends AppCompatActivity {
     private void showCreateFieldDialog(List<ExpenseFieldDefinitionEntity> definitions,
                                        LinearLayout fieldsContainer,
                                        List<FieldInput> inputs,
-                                       List<ConstantEntity> constants) {
+                                       List<ConstantEntity> constants,
+                                       int expenseId) {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), 0);
@@ -935,25 +1402,36 @@ public class ExpensesActivity extends AppCompatActivity {
         nameInput.setHint("Название поля");
         form.addView(nameInput);
         Spinner typeSpinner = new Spinner(this);
-        String[] types = {"Текст", "Число", "Дата"};
+        String[] types = {"Текст", "Число", "Дата", "Категориальный"};
         typeSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, types));
         form.addView(typeSpinner);
         EditText unitInput = new EditText(this);
         unitInput.setHint("Единица измерения (необязательно)");
         form.addView(unitInput);
+        LinearLayout optionsEditor = new LinearLayout(this);
+        optionsEditor.setOrientation(LinearLayout.VERTICAL);
+        optionsEditor.setPadding(0, dp(4), 0, dp(4));
+        form.addView(optionsEditor);
+        List<EditText> optionInputs = new ArrayList<>();
+        Button addOptionButton = new Button(this);
+        addOptionButton.setText("+ Добавить значение");
+        addOptionButton.setAllCaps(false);
+        addOptionButton.setTextColor(colorAccent);
+        addOptionButton.setOnClickListener(v -> addCategoryOptionRow(optionsEditor, optionInputs, ""));
+        optionsEditor.addView(addOptionButton);
+        Runnable updateTypeVisibility = () -> {
+            int position = typeSpinner.getSelectedItemPosition();
+            unitInput.setVisibility(position == 0 || position == 2 ? View.GONE : View.VISIBLE);
+            optionsEditor.setVisibility(position == 3 ? View.VISIBLE : View.GONE);
+            if (position == 0 || position == 2) unitInput.setText("");
+        };
         typeSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(android.widget.AdapterView<?> parent, View view,
-                                       int position, long id) {
-                boolean dateSelected = position == 2;
-                unitInput.setVisibility(dateSelected ? View.GONE : View.VISIBLE);
-                if (dateSelected) unitInput.setText("");
-            }
-
-            @Override
-            public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view,
+                                                 int position, long id) { updateTypeVisibility.run(); }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         });
+        updateTypeVisibility.run();
         AlertDialog createDialog = new AlertDialog.Builder(this)
                 .setTitle("Новое поле")
                 .setView(form)
@@ -964,20 +1442,29 @@ public class ExpensesActivity extends AppCompatActivity {
                 .setOnClickListener(v -> {
                     String name = nameInput.getText().toString().trim();
                     if (name.isEmpty()) { nameInput.setError("Введите название"); return; }
-                    String type = typeSpinner.getSelectedItemPosition() == 1 ? "NUMBER"
-                            : typeSpinner.getSelectedItemPosition() == 2 ? "DATE" : "TEXT";
-                    String unit = "DATE".equals(type) ? "" : unitInput.getText().toString().trim();
+                    int typePosition = typeSpinner.getSelectedItemPosition();
+                    String type = typePosition == 1 ? "NUMBER"
+                            : typePosition == 2 ? "DATE"
+                            : typePosition == 3 ? "CATEGORY" : "TEXT";
+                    String options = collectCategoryOptions(optionInputs);
+                    if ("CATEGORY".equals(type) && options.isEmpty()) {
+                        Toast.makeText(this, "Добавьте хотя бы одно значение", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String unit = ("DATE".equals(type) || "TEXT".equals(type))
+                            ? "" : unitInput.getText().toString().trim();
                     String key = name.toLowerCase(Locale.ROOT).replaceAll("[^a-zа-я0-9]+", "_")
                             + "_" + UUID.randomUUID().toString().substring(0, 8);
                     ExpenseFieldDefinitionEntity definition = new ExpenseFieldDefinitionEntity(
                             categoryId, name, key, type, unit.isEmpty() ? null : unit,
                             false, definitions.size());
+                    definition.options = "CATEGORY".equals(type) ? options : null;
                     databaseExecutor.execute(() -> {
                         definition.id = (int) database.expenseFieldDefinitionDao().insert(definition);
                         FormulaRecalculator.recalculateAll(database);
                         runOnUiThread(() -> {
                             definitions.add(definition);
-                            addFieldInput(fieldsContainer, inputs, definition, null, constants);
+                            addFieldInput(fieldsContainer, inputs, definition, null, constants, expenseId);
                             createDialog.dismiss();
                         });
                     });
@@ -1367,6 +1854,11 @@ public class ExpensesActivity extends AppCompatActivity {
 
             card.setBackground(cardBackground);
             card.setElevation(dp(1));
+            View cardInsertBefore = new View(this);
+            cardInsertBefore.setBackgroundColor(colorAccent);
+            cardInsertBefore.setVisibility(View.GONE);
+            card.addView(cardInsertBefore, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(4)));
 
             LinearLayout.LayoutParams cardParams =
                     new LinearLayout.LayoutParams(
@@ -1381,22 +1873,36 @@ public class ExpensesActivity extends AppCompatActivity {
             header.setOrientation(LinearLayout.HORIZONTAL);
             header.setGravity(android.view.Gravity.CENTER_VERTICAL);
 
+            TextView cardDragHandle = new TextView(this);
+            cardDragHandle.setText("⠿");
+            cardDragHandle.setTextSize(24);
+            cardDragHandle.setTextColor(colorSecondary);
+            cardDragHandle.setGravity(android.view.Gravity.CENTER);
+            cardDragHandle.setContentDescription("Удерживайте и перетащите, чтобы переместить карточку");
+            cardDragHandle.setPadding(0, 0, dp(8), 0);
+            header.addView(cardDragHandle, new LinearLayout.LayoutParams(dp(34), dp(38)));
+
             TextView title = new TextView(this);
-            title.setText("Расход №" + (expenses.indexOf(expense) + 1));
+            String displayTitle = expense.title == null || expense.title.trim().isEmpty()
+                    ? (expense.isDraft ? "Незавершённая карточка" : "Расход №" + (expenses.indexOf(expense) + 1))
+                    : expense.title;
+            title.setText(displayTitle);
             title.setTextSize(16);
             title.setTextColor(Color.rgb(38, 54, 75));
             title.setTypeface(null, Typeface.BOLD);
             header.addView(title, new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
-            TextView collapseButton = new TextView(this);
-            collapseButton.setTextSize(18);
-            collapseButton.setTextColor(colorAccent);
-            collapseButton.setGravity(android.view.Gravity.CENTER);
-            collapseButton.setContentDescription("Свернуть или развернуть карточку");
-            collapseButton.setPadding(dp(10), dp(2), dp(2), dp(2));
-            header.addView(collapseButton, new LinearLayout.LayoutParams(
-                    dp(38), dp(34)));
+            TextView renameButton = new TextView(this);
+            renameButton.setText("✎");
+            renameButton.setTextSize(19);
+            renameButton.setTextColor(colorAccent);
+            renameButton.setGravity(android.view.Gravity.CENTER);
+            renameButton.setContentDescription("Переименовать карточку");
+            renameButton.setPadding(dp(6), 0, dp(6), 0);
+            header.addView(renameButton, new LinearLayout.LayoutParams(dp(34), dp(34)));
+            renameButton.setOnClickListener(v -> showRenameExpenseDialog(expense));
+
             card.addView(header);
 
             LinearLayout content = new LinearLayout(this);
@@ -1405,13 +1911,13 @@ public class ExpensesActivity extends AppCompatActivity {
             String collapsedKey = "collapsed_" + categoryId + "_" + expense.id;
             boolean initiallyCollapsed = cardUiPreferences.getBoolean(collapsedKey, false);
             content.setVisibility(initiallyCollapsed ? View.GONE : View.VISIBLE);
-            collapseButton.setText(initiallyCollapsed ? "▶" : "▼");
-            collapseButton.setOnClickListener(v -> {
+            Runnable toggleCard = () -> {
                 boolean collapse = content.getVisibility() == View.VISIBLE;
                 content.setVisibility(collapse ? View.GONE : View.VISIBLE);
-                collapseButton.setText(collapse ? "▶" : "▼");
                 cardUiPreferences.edit().putBoolean(collapsedKey, collapse).apply();
-            });
+            };
+            // Карточка сворачивается и раскрывается нажатием на заголовок.
+            header.setOnClickListener(v -> toggleCard.run());
 
             card.addView(content);
 
@@ -1563,10 +2069,99 @@ public class ExpensesActivity extends AppCompatActivity {
             );
 
             content.addView(buttonsRow, buttonsParams);
+            View cardInsertAfter = new View(this);
+            cardInsertAfter.setBackgroundColor(colorAccent);
+            cardInsertAfter.setVisibility(View.GONE);
+            card.addView(cardInsertAfter, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(4)));
+
+            // Перемещение карточки запускается удержанием любой её области,
+            // включая верхнюю плашку. Обычное короткое нажатие на плашку сворачивает карточку.
+            View.OnLongClickListener startCardDrag = v -> {
+                if (!filterRules.isEmpty() || (searchQuery != null && !searchQuery.trim().isEmpty())
+                        || (sortMode != null && !sortMode.isEmpty() && !"date_desc".equals(sortMode))) {
+                    Toast.makeText(this, "Сбросьте фильтры и сортировку для перемещения карточек", Toast.LENGTH_SHORT).show();
+                    return true;
+                }
+                ClipData dragData = ClipData.newPlainText("expenseId", String.valueOf(expense.id));
+                Toast.makeText(this, "Перетащите карточку. Синяя линия покажет место вставки.", Toast.LENGTH_SHORT).show();
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    card.startDragAndDrop(dragData, new View.DragShadowBuilder(card), expense.id, 0);
+                } else {
+                    card.startDrag(dragData, new View.DragShadowBuilder(card), expense.id, 0);
+                }
+                return true;
+            };
+            card.setOnLongClickListener(startCardDrag);
+            header.setOnLongClickListener(startCardDrag);
+            cardDragHandle.setOnLongClickListener(startCardDrag);
+            title.setOnLongClickListener(startCardDrag);
+            View.OnDragListener cardDropListener = (target, event) -> {
+                int action = event.getAction();
+                if (action == DragEvent.ACTION_DRAG_STARTED) {
+                    return event.getClipDescription() != null
+                            && "expenseId".contentEquals(event.getClipDescription().getLabel());
+                }
+                if (action == DragEvent.ACTION_DRAG_ENTERED || action == DragEvent.ACTION_DRAG_LOCATION) {
+                    autoScrollDuringDrag(target, event);
+                    boolean insertAfter = getDragYInView(target, card, event) >= card.getHeight() / 2f;
+                    cardInsertBefore.setVisibility(insertAfter ? View.GONE : View.VISIBLE);
+                    cardInsertAfter.setVisibility(insertAfter ? View.VISIBLE : View.GONE);
+                    cardDragHandle.setText("⠿");
+                    return true;
+                }
+                if (action == DragEvent.ACTION_DRAG_EXITED || action == DragEvent.ACTION_DRAG_ENDED) {
+                    cardInsertBefore.setVisibility(View.GONE);
+                    cardInsertAfter.setVisibility(View.GONE);
+                    cardInsertBefore.setVisibility(View.GONE);
+                    cardInsertAfter.setVisibility(View.GONE);
+                    card.setBackground(cardBackground);
+                    card.setElevation(dp(1));
+                    cardDragHandle.setText("⠿");
+                    return true;
+                }
+                if (action == DragEvent.ACTION_DROP) {
+                    int draggedId = -1;
+                    try { draggedId = Integer.parseInt(event.getClipData().getItemAt(0).getText().toString()); }
+                    catch (Exception ignored) { }
+                    boolean insertAfter = getDragYInView(target, card, event) >= card.getHeight() / 2f;
+                    if (draggedId > 0 && draggedId != expense.id) {
+                        reorderExpenseCards(draggedId, expense.id, insertAfter);
+                    }
+                    card.setBackground(cardBackground);
+                    card.setElevation(dp(1));
+                    cardDragHandle.setText("⠿");
+                    return true;
+                }
+                return true;
+            };
+            setDragListenerRecursively(card, cardDropListener);
 
             expensesContainer.addView(card, cardParams);
         }
         renderSavedCharts();
+    }
+
+    private void reorderExpenseCards(int draggedId, int targetId, boolean insertAfter) {
+        databaseExecutor.execute(() -> {
+            List<ExpenseEntity> ordered = database.expenseDao().getByCategoryId(categoryId);
+            int from = -1, to = -1;
+            for (int i = 0; i < ordered.size(); i++) {
+                if (ordered.get(i).id == draggedId) from = i;
+                if (ordered.get(i).id == targetId) to = i;
+            }
+            if (from < 0 || to < 0 || from == to) return;
+            ExpenseEntity moving = ordered.remove(from);
+            if (from < to) to--;
+            int insertionIndex = Math.max(0, Math.min(ordered.size(), to + (insertAfter ? 1 : 0)));
+            ordered.add(insertionIndex, moving);
+            for (int i = 0; i < ordered.size(); i++) {
+                ExpenseEntity item = ordered.get(i);
+                item.sortOrder = i + 1;
+                database.expenseDao().update(item);
+            }
+            runOnUiThread(this::loadExpenses);
+        });
     }
 
     private static class ChartConfig {

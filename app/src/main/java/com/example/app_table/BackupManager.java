@@ -218,6 +218,9 @@ public final class BackupManager {
             json.put("amount", item.amount);
             json.put("date", item.date);
             putNullable(json, "description", item.description);
+            putNullable(json, "title", item.title);
+            json.put("isDraft", item.isDraft);
+            json.put("sortOrder", item.sortOrder);
             array.put(json);
         }
         return array;
@@ -324,6 +327,9 @@ public final class BackupManager {
                     item.getLong("amount"),
                     item.getLong("date"),
                     nullableString(item, "description"));
+            entity.title = nullableString(item, "title");
+            entity.isDraft = item.optBoolean("isDraft", false);
+            entity.sortOrder = item.optInt("sortOrder", 0);
             entity.id = item.getInt("id");
             result.add(entity);
         }

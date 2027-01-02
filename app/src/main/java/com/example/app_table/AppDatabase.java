@@ -14,7 +14,7 @@ import androidx.room.RoomDatabase;
                 ConstantEntity.class,
                 ExpenseAttachmentEntity.class
         },
-        version = 8,
+        version = 10,
         exportSchema = false
 )
 public abstract class AppDatabase extends RoomDatabase {

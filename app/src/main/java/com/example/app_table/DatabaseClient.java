@@ -1,6 +1,7 @@
 package com.example.app_table;
 
 import android.content.Context;
+import android.database.Cursor;
 
 import androidx.room.Room;
 import androidx.room.migration.Migration;
@@ -129,6 +130,64 @@ public class DatabaseClient {
                 }
             };
 
+
+    private static final Migration MIGRATION_8_9 =
+            new Migration(8, 9) {
+                @Override
+                public void migrate(SupportSQLiteDatabase db) {
+                    db.execSQL("ALTER TABLE expenses ADD COLUMN title TEXT");
+                    db.execSQL("ALTER TABLE expenses ADD COLUMN isDraft INTEGER NOT NULL DEFAULT 0");
+                    db.execSQL("ALTER TABLE expenses ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0");
+                }
+            };
+
+    // Проверяет наличие столбца, чтобы миграции были безопасны
+    // для баз, в которых часть изменений уже присутствует.
+    private static boolean columnExists(
+            SupportSQLiteDatabase db,
+            String tableName,
+            String columnName
+    ) {
+        try (Cursor cursor = db.query("PRAGMA table_info(`" + tableName + "`)") ) {
+            int nameIndex = cursor.getColumnIndex("name");
+            if (nameIndex < 0) return false;
+
+            while (cursor.moveToNext()) {
+                if (columnName.equals(cursor.getString(nameIndex))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void addColumnIfMissing(
+            SupportSQLiteDatabase db,
+            String tableName,
+            String columnName,
+            String columnDefinition
+    ) {
+        if (!columnExists(db, tableName, columnName)) {
+            db.execSQL("ALTER TABLE `" + tableName + "` ADD COLUMN `" +
+                    columnName + "` " + columnDefinition);
+        }
+    }
+
+    private static final Migration MIGRATION_9_10 =
+            new Migration(9, 10) {
+                @Override
+                public void migrate(SupportSQLiteDatabase db) {
+                    // Эти поля могли отсутствовать в некоторых базах версии 9,
+                    // хотя по актуальной ExpenseEntity они обязательны.
+                    addColumnIfMissing(db, "expenses", "title", "TEXT");
+                    addColumnIfMissing(db, "expenses", "isDraft", "INTEGER NOT NULL DEFAULT 0");
+                    addColumnIfMissing(db, "expenses", "sortOrder", "INTEGER NOT NULL DEFAULT 0");
+
+                    // Варианты значений для полей типа CATEGORY.
+                    addColumnIfMissing(db, "expense_field_definitions", "options", "TEXT");
+                }
+            };
+
     private DatabaseClient(Context context) {
 
         database = Room.databaseBuilder(
@@ -141,7 +200,9 @@ public class DatabaseClient {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
-                        MIGRATION_7_8
+                        MIGRATION_7_8,
+                        MIGRATION_8_9,
+                        MIGRATION_9_10
                 )
                 .build();
     }

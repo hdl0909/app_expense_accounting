@@ -143,6 +143,62 @@ public final class FormulaRecalculator {
         }
     }
 
+    /** Обновляет текстовые ссылки на переименованное поле во всех формулах категории. */
+    public static void renameFieldReferences(AppDatabase database, int categoryId,
+                                             String oldName, String newName) {
+        if (database == null || oldName == null || oldName.trim().isEmpty()
+                || newName == null || newName.trim().isEmpty()
+                || oldName.equals(newName)) return;
+
+        List<ExpenseEntity> expenses = database.expenseDao().getByCategoryId(categoryId);
+        if (expenses == null || expenses.isEmpty()) return;
+        List<ExpenseFieldValueEntity> changed = new ArrayList<>();
+        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(
+                "\\[" + java.util.regex.Pattern.quote(oldName) + "\\]",
+                java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+        String replacement = java.util.regex.Matcher.quoteReplacement("[" + newName + "]");
+        for (ExpenseEntity expense : expenses) {
+            List<ExpenseFieldValueEntity> values =
+                    database.expenseFieldValueDao().getByExpenseId(expense.id);
+            for (ExpenseFieldValueEntity value : values) {
+                if (value.formulaExpression == null || value.formulaExpression.trim().isEmpty()) continue;
+                String updated = pattern.matcher(value.formulaExpression).replaceAll(replacement);
+                if (!updated.equals(value.formulaExpression)) {
+                    value.formulaExpression = updated;
+                    changed.add(value);
+                }
+            }
+        }
+        if (!changed.isEmpty()) database.expenseFieldValueDao().insertAll(changed);
+    }
+
+    /**
+     * Формула поля является общей настройкой категории: после её изменения
+     * обновляем выражение во всех карточках, где для этого поля уже была формула.
+     * Ручные значения и пустые поля не перезаписываются.
+     */
+    public static void synchronizeFormulaAcrossCategory(AppDatabase database, int categoryId,
+                                                        int fieldDefinitionId, String expression) {
+        if (database == null || expression == null || expression.trim().isEmpty()) return;
+        List<ExpenseEntity> expenses = database.expenseDao().getByCategoryId(categoryId);
+        if (expenses == null || expenses.isEmpty()) return;
+        List<ExpenseFieldValueEntity> changed = new ArrayList<>();
+        for (ExpenseEntity expense : expenses) {
+            List<ExpenseFieldValueEntity> values =
+                    database.expenseFieldValueDao().getByExpenseId(expense.id);
+            for (ExpenseFieldValueEntity value : values) {
+                if (value.fieldDefinitionId == fieldDefinitionId
+                        && value.formulaExpression != null
+                        && !value.formulaExpression.trim().isEmpty()
+                        && !expression.equals(value.formulaExpression)) {
+                    value.formulaExpression = expression;
+                    changed.add(value);
+                }
+            }
+        }
+        if (!changed.isEmpty()) database.expenseFieldValueDao().insertAll(changed);
+    }
+
     private static String normalize(String value) {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
